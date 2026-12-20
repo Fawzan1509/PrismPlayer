@@ -4,11 +4,13 @@ A lightweight, native macOS media and streaming player built for Apple Silicon a
 
 > **Status:** Actively under development. Features, playback edge cases, and UI polish are being refined ahead of the first stable public release.
 
-<!-- Add 2–3 screenshots in docs/screenshots/ before publishing:
-![Home & Catalog](docs/screenshots/home.png)
-![Stream Picker](docs/screenshots/streams.png)
-![Stats for Nerds](docs/screenshots/stats.png)
--->
+### Screenshots
+
+![Home & Catalog](docs/screenshots/home.jpg)
+
+| Playback & Controls (`4K • DV P8.1 • E-AC-3 Atmos`) | Stats for Nerds (`I`) & RAM Ring Buffer |
+|---|---|
+| ![Playback & Controls](docs/screenshots/player.jpg) | ![Stats for Nerds](docs/screenshots/stats.jpg) |
 
 ---
 
