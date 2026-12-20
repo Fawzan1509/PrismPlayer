@@ -1,0 +1,1617 @@
+import AppKit
+import AVFoundation
+import Combine
+import Foundation
+import UniformTypeIdentifiers
+
+/// Lightweight isolated clock updated at 4 Hz (`0.25s`) so the scrubber and time labels
+/// redraw independently without invalidating the `AVPlayerView` layer tree.
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var isScrubbing: Bool = false
+    @Published var scrubValue: Double = 0
+}
+
+@MainActor
+final class PlayerViewModel: ObservableObject {
+    @Published var urlInput: String = ""
+    @Published var clipboardCandidateURL: String?
+    @Published var isLoading: Bool = false
+    @Published var isSeeking: Bool = false
+    @Published var statusMessage: String?
+    @Published var errorMessage: String?
+
+    @Published var health: HealthResponse?
+    @Published var session: SessionResponse?
+    @Published var context: PlaybackContext = .direct()
+    @Published var isPlaying: Bool = false {
+        didSet {
+            if isPlaying != oldValue {
+                hudModel.setPlaying(isPlaying)
+            }
+        }
+    }
+    @Published var isMuted: Bool = false
+    @Published var volume: Float = 1.0
+
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var isScrubbing: Bool = false
+    @Published var scrubValue: Double = 0
+
+    // Tracks & subtitles
+    @Published var selectedAudioIndex: Int?
+    @Published var selectedSubtitleID: String = "off" // "off" | "embedded:<idx>" | "addon:<id>" | "external"
+    @Published var addonSubtitles: [AddonSubtitle] = []
+    @Published var activeSubtitleText: String?
+    @Published var activeSubtitleLine: ActiveSubtitleLine?
+    @Published var externalSubtitleName: String?
+    @Published var isNotchSafe: Bool = UserDefaults.standard.bool(forKey: "com.prismplayer.notchSafe") {
+        didSet { UserDefaults.standard.set(isNotchSafe, forKey: "com.prismplayer.notchSafe") }
+    }
+    @Published var isLoadingSubtitle: Bool = false
+    @Published var subtitleOffsetMs: Double = 0
+    @Published var audioOffsetMs: Int = 0
+    @Published var subtitleFontSize: Double = 21
+    @Published var subtitleBgOpacity: Double = 0.65
+    @Published var subtitleBottomOffset: Double = UserDefaults.standard.object(forKey: "com.prismplayer.subBottomOffset") as? Double ?? 114 {
+        didSet {
+            UserDefaults.standard.set(subtitleBottomOffset, forKey: "com.prismplayer.subBottomOffset")
+        }
+    }
+
+    // Skip segments & chapters & episode drawer & polish
+    @Published var skipSegments: [SkipSegment] = []
+    @Published var activeSkipSegment: SkipSegment?
+    @Published var showNextEpisodePrompt: Bool = false
+    @Published var showEpisodeDrawer: Bool = false {
+        didSet { syncOverlayOpenToHUD() }
+    }
+    @Published var showSubtitleSheet: Bool = false {
+        didSet { syncOverlayOpenToHUD() }
+    }
+    @Published var showStreamsDrawer: Bool = false {
+        didSet { syncOverlayOpenToHUD() }
+    }
+    @Published var showStatsForNerds: Bool = false {
+        didSet {
+            if showStatsForNerds {
+                statsModel.start(
+                    proxy: proxy,
+                    sessionId: session?.sessionId,
+                    player: player,
+                    isBufferingProvider: { [weak self] in
+                        guard let self else { return false }
+                        return self.isLoading || self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                    },
+                    directPlayerProvider: { [weak self] in
+                        self?.isPlayerFetchingRemoteDirectly ?? false
+                    }
+                )
+            } else {
+                statsModel.stop()
+            }
+        }
+    }
+    @Published var showWarningsPopover: Bool = false {
+        didSet { syncOverlayOpenToHUD() }
+    }
+    @Published var showAudioPopover: Bool = false {
+        didSet { syncOverlayOpenToHUD() }
+    }
+    @Published var hudToast: String?
+    @Published var playbackRate: Float = 1.0
+    @Published var isHoveringControls: Bool = true
+    @Published var chapters: [ChapterInfo] = []
+    @Published var nightMode: Bool = false
+    @Published var aspectMode: VideoAspectMode = .fit
+    @Published var nextFailoverCandidate: StreamCandidate?
+    @Published var p2pStats: TorrServerStats?
+    let p2pTelemetry = P2PTelemetryModel()
+    let playbackClock = PlaybackClock()
+    let metricsTracker = AVMetricsTracker()
+    let statsModel = StatsForNerdsModel()
+    let hudModel = PlayerHUDVisibilityModel()
+    private var preBoostPlaybackRate: Float?
+    @Published var bitrateWarning: String?
+
+    // Settings mirror
+    @Published var settings = AppSettings()
+
+    // Callbacks into AppState
+    var onRequestPlayEpisode: ((EpisodeInfo, PlaybackContext) -> Void)?
+    var onRequestPlayFallback: ((StreamCandidate, PlaybackContext) -> Void)?
+    var onRequestClose: (() -> Void)?
+    var onRequestMiniPlayer: (() -> Void)?
+    var onSettingsChanged: ((AppSettings) -> Void)?
+
+    let player = AVPlayer()
+    let nowPlaying = NowPlayingManager()
+    let pipManager = PiPManager()
+    let audioMonitor = AudioRouteMonitor()
+    private let displayRefreshManager = DisplayRefreshRateManager()
+    private let proxy: ProxyClient
+    private var timeObserver: Any?
+    private var cancellables = Set<AnyCancellable>()
+    private var itemCancellables = Set<AnyCancellable>()
+    private var subtitleCues: [SubtitleCue] = []
+    private var seekOffsetSeconds: Double = 0
+    private var autoSkippedIDs = Set<String>()
+    private var lastProgressSaveAt: Double = -999
+    private var lastScrobblePercent: Double = -1
+    private var currentSourceURL: String = ""
+    private var attemptedFallbackURLs = Set<String>()
+    private var p2pPollTask: Task<Void, Never>?
+    private var pendingSeekTask: Task<Void, Never>?
+    private var activeSeekTask: Task<Void, Never>?
+    private var sessionHealthTask: Task<Void, Never>?
+    private var nextEpisodePrewarmTask: Task<Void, Never>?
+    private var prewarmedTorrentActive = false
+    private var recoveryRetriesUsed: Int = 0
+    private var belowRequiredSince: Date?
+    private var streamingActivity: NSObjectProtocol?
+    private var pausedByAirPodsDisconnectAt: Date?
+    private var wasPlayingBeforeAirPodsDisconnect = false
+    private var autoResumeTask: Task<Void, Never>?
+
+    var isHDRContent: Bool {
+        guard let dr = session?.probe.video?.dynamicRange else { return false }
+        return dr == .dolbyVision || dr == .hdr10 || dr == .hlg
+    }
+
+    private func updateStreamingPowerState(isActivePlaying: Bool, isBuffering: Bool) {
+        // Prevent display sleep ONLY while actively playing video (false when paused/stopped).
+        if player.preventsDisplaySleepDuringVideoPlayback != isActivePlaying {
+            player.preventsDisplaySleepDuringVideoPlayback = isActivePlaying
+        }
+        // Hold App Nap prevention token ONLY while a remux or P2P session is live and active.
+        let needsActivity = (session?.playbackMode != "direct" && session != nil || p2pTelemetry.isActiveP2P)
+            && (isActivePlaying || isBuffering)
+        if needsActivity && streamingActivity == nil {
+            streamingActivity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep,
+                reason: "PrismPlayer active media streaming"
+            )
+        } else if !needsActivity, let token = streamingActivity {
+            ProcessInfo.processInfo.endActivity(token)
+            streamingActivity = nil
+        }
+    }
+
+    init(proxy: ProxyClient = ProxyClient()) {
+        self.proxy = proxy
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.preventsDisplaySleepDuringVideoPlayback = false
+        player.volume = volume
+        setupPlayerObservers()
+        setupNowPlayingCommands()
+        refreshClipboardCandidate()
+        audioMonitor.onRouteChange = { [weak self] old, new in
+            self?.handleAudioRouteChange(from: old, to: new)
+        }
+        audioMonitor.onLowBattery = { [weak self] message in
+            self?.showHudToast(message)
+        }
+        audioMonitor.start()
+        hudModel.playbackSnapshotProvider = { [weak self] in
+            guard let self else { return (0, 1.0) }
+            let cur = self.playbackClock.currentTime > 0 ? self.playbackClock.currentTime : self.currentTime
+            let dur = self.playbackClock.duration > 0 ? self.playbackClock.duration : self.duration
+            return (max(0, dur - cur), self.playbackRate)
+        }
+    }
+
+    func applySettings(_ newSettings: AppSettings) {
+        settings = newSettings
+        subtitleFontSize = newSettings.subtitleFontSize
+        subtitleBgOpacity = newSettings.subtitleBgOpacity
+        nightMode = newSettings.nightMode
+        if let mode = VideoAspectMode(rawValue: newSettings.videoAspectMode) {
+            aspectMode = mode
+        }
+        applyBufferSettings(newSettings)
+        applySpatialAudioToCurrentItem()
+    }
+
+    /// Applies buffer settings immediately, including the active `AVPlayerItem`.
+    func applyBufferSettings(_ newSettings: AppSettings) {
+        settings.ramBufferLimitMb = newSettings.ramBufferLimitMb
+        settings.ramRewindPercent = newSettings.ramRewindPercent
+        settings.avplayerForwardBufferSec = newSettings.avplayerForwardBufferSec
+        settings.prebufferWhilePaused = newSettings.prebufferWhilePaused
+        guard let item = player.currentItem else { return }
+        let target = Double(max(15, newSettings.avplayerForwardBufferSec))
+        if item.preferredForwardBufferDuration != target {
+            item.preferredForwardBufferDuration = target
+        }
+    }
+
+    private func setupNowPlayingCommands() {
+        nowPlaying.onPlay = { [weak self] in
+            self?.clearAutoResumeState()
+            self?.player.play()
+        }
+        nowPlaying.onPause = { [weak self] in
+            self?.clearAutoResumeState()
+            self?.player.pause()
+        }
+        nowPlaying.onToggle = { [weak self] in self?.togglePlayPause() }
+        nowPlaying.onSkipForward = { [weak self] in self?.skip(by: 10) }
+        nowPlaying.onSkipBackward = { [weak self] in self?.skip(by: -10) }
+        nowPlaying.onSeek = { [weak self] target in self?.commitSeek(to: target) }
+    }
+
+    var hasActiveSession: Bool { session != nil || (context.isHlsDirect && !currentSourceURL.isEmpty) }
+
+    /// True only when AVPlayer itself fetches a remote URL (not the 127.0.0.1 proxy).
+    /// Used to decide whether `observedBitrate` is genuine upstream throughput.
+    var isPlayerFetchingRemoteDirectly: Bool {
+        if let session {
+            guard session.playbackMode == "direct" else { return false }
+            let lc = session.playlistUrl.lowercased()
+            return (lc.hasPrefix("http://") || lc.hasPrefix("https://"))
+                && !lc.contains("127.0.0.1") && !lc.contains("localhost")
+        }
+        if context.isHlsDirect && context.headers.isEmpty {
+            let lc = currentSourceURL.lowercased()
+            return lc.hasPrefix("http://") || lc.hasPrefix("https://")
+        }
+        return false
+    }
+
+    var activeAudioTrack: AudioStreamInfo? {
+        guard let session else { return nil }
+        if let idx = selectedAudioIndex {
+            return session.probe.audioStreams.first { $0.streamIndex == idx }
+        }
+        return session.probe.audioStreams.first
+    }
+
+    var canConvertDvP7: Bool {
+        guard let session, let dv = session.probe.video?.dolbyVision else { return false }
+        return dv.profile == 7 && (health?.doviToolAvailable ?? false)
+    }
+
+    func refreshClipboardCandidate() {
+        guard let raw = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              isStreamableURL(raw)
+        else {
+            clipboardCandidateURL = nil
+            return
+        }
+        clipboardCandidateURL = raw != currentSourceURL ? raw : nil
+    }
+
+    func pasteAndPlayFromClipboard() {
+        guard let raw = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              isStreamableURL(raw)
+        else {
+            errorMessage = "Clipboard does not contain a valid http:// or https:// stream URL."
+            return
+        }
+        urlInput = raw
+        clipboardCandidateURL = nil
+        startStream(raw, context: .direct(title: URL(string: raw)?.lastPathComponent ?? "Stream", isHls: raw.lowercased().contains(".m3u8")))
+    }
+
+    func playEnteredURL() {
+        let trimmed = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Paste a stream URL (e.g. Stremio local server or Debrid HTTPS link)."
+            return
+        }
+        startStream(trimmed, context: .direct(title: URL(string: trimmed)?.lastPathComponent ?? "Stream", isHls: trimmed.lowercased().contains(".m3u8")))
+    }
+
+    func startStream(_ rawURL: String, context: PlaybackContext = .direct(), dvP7Convert: Bool = false) {
+        self.context = context
+        self.currentSourceURL = rawURL
+        errorMessage = nil
+        isLoading = true
+        clipboardCandidateURL = nil
+        subtitleCues = []
+        activeSubtitleText = nil
+        externalSubtitleName = nil
+        selectedSubtitleID = "off"
+        subtitleOffsetMs = 0
+        audioOffsetMs = currentOutputPreset.audioOffsetMs
+        clearAutoResumeState()
+        skipSegments = []
+        activeSkipSegment = nil
+        autoSkippedIDs.removeAll()
+        addonSubtitles = []
+        chapters = []
+        showNextEpisodePrompt = false
+        nextFailoverCandidate = nil
+        lastProgressSaveAt = -999
+        lastScrobblePercent = -1
+        playbackRate = 1.0
+        attemptedFallbackURLs.insert(rawURL)
+        recoveryRetriesUsed = 0
+        belowRequiredSince = nil
+        bitrateWarning = nil
+        cancelNextEpisodePrewarm()
+        p2pTelemetry.start(proxy: proxy, rawURL: rawURL) { [weak self] in
+            guard let self else { return false }
+            return self.isLoading || self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        }
+
+        if context.isHlsDirect {
+            // Public HLS streams (no custom headers) go straight to AVPlayer for zero-overhead
+            // native fMP4 / BYTERANGE / Dolby Vision / E-AC-3 Atmos playback.
+            // Header-protected HLS streams route through our 127.0.0.1 proxy (which forwards Range/206).
+            statusMessage = "Connecting HLS stream…";
+            let targetURL: URL?
+            if context.headers.isEmpty {
+                targetURL = URL(string: rawURL)
+            } else {
+                targetURL = proxy.proxiedStreamURL(for: rawURL, headers: context.headers) ?? URL(string: rawURL)
+            }
+            guard let finalURL = targetURL else {
+                isLoading = false
+                statusMessage = nil
+                errorMessage = "Invalid HLS URL."
+                return
+            }
+            session = nil
+            seekOffsetSeconds = 0
+            duration = 0
+            currentTime = 0
+            playAVPlayerURL(finalURL, autoPlay: true)
+            statusMessage = nil
+            isLoading = false
+            loadMetadataExtras(for: context)
+            return
+        }
+
+        statusMessage = "Probing stream…"
+        Task {
+            do {
+                let h = try await proxy.ensureRunning()
+                health = h
+                guard h.ffmpegAvailable && h.ffprobeAvailable else {
+                    throw ProxyClientError.proxyUnavailable(
+                        "ffmpeg/ffprobe are required. Install them with: brew install ffmpeg"
+                    )
+                }
+
+                statusMessage = "Starting fMP4 HLS remux…"
+                let newSession = try await proxy.createSession(
+                    streamURL: rawURL,
+                    headers: context.headers,
+                    seekSeconds: context.initialSeekSeconds,
+                    dvP7Convert: dvP7Convert,
+                    audioFallback: settings.audioFallback,
+                    nightMode: nightMode
+                )
+                applySession(newSession, autoPlay: true)
+                statusMessage = nil
+                isLoading = false
+                loadMetadataExtras(for: context)
+                sendScrobble(action: "start")
+            } catch {
+                isLoading = false
+                statusMessage = nil
+                handleStreamFailure(error.localizedDescription)
+            }
+        }
+    }
+
+    private func loadMetadataExtras(for ctx: PlaybackContext) {
+        if let imdbId = ctx.imdbId, !imdbId.isEmpty {
+            Task { [weak self] in
+                guard let self else { return }
+                let remote = await self.proxy.fetchSkipSegments(
+                    imdbId: imdbId,
+                    type: ctx.mediaType,
+                    season: ctx.season,
+                    episode: ctx.episode
+                )
+                if !remote.isEmpty {
+                    self.skipSegments = remote
+                } else if !self.chapters.isEmpty {
+                    // Offline fallback: derive Skip Intro / Recap / Credits directly from MKV chapter titles.
+                    self.skipSegments = Self.chaptersToSkipSegments(self.chapters)
+                }
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                self.addonSubtitles = (try? await self.proxy.searchAddonSubtitles(
+                    type: ctx.mediaType,
+                    imdbId: imdbId,
+                    season: ctx.season,
+                    episode: ctx.episode
+                )) ?? []
+                // Note when MKV only ships bitmap PGS/VobSub subtitles and suggest external addon subs.
+                if let subs = self.session?.probe.subtitleStreams,
+                   !subs.isEmpty,
+                   !subs.contains(where: \.isTextBased),
+                   !self.addonSubtitles.isEmpty {
+                    self.showHudToast("PGS/VobSub only — external subtitles loaded in menu")
+                }
+            }
+        } else if !chapters.isEmpty {
+            skipSegments = Self.chaptersToSkipSegments(chapters)
+        }
+    }
+
+    private static func chaptersToSkipSegments(_ chapters: [ChapterInfo]) -> [SkipSegment] {
+        var out: [SkipSegment] = []
+        for ch in chapters {
+            guard ch.endSeconds > ch.startSeconds + 2.0 else { continue }
+            let lc = ch.title.trimmingCharacters(in: .whitespaces).lowercased()
+            let hasWord: (String) -> Bool = { w in
+                lc == w || lc.hasPrefix("\(w) ") || lc.hasPrefix("\(w):") || lc.hasSuffix(" \(w)") || lc.contains(" \(w) ")
+            }
+            if hasWord("recap") || lc.contains("previously on") {
+                out.append(SkipSegment(kind: "recap", label: "Skip Recap", startSeconds: ch.startSeconds, endSeconds: ch.endSeconds, source: "MKV Chapter"))
+            } else if hasWord("op") || lc.contains("opening") || lc.contains("intro") {
+                out.append(SkipSegment(kind: "intro", label: "Skip Intro", startSeconds: ch.startSeconds, endSeconds: ch.endSeconds, source: "MKV Chapter"))
+            } else if hasWord("ed") || lc.contains("ending") || lc.contains("credits") || lc.contains("outro") {
+                out.append(SkipSegment(kind: "credits", label: "Skip Credits", startSeconds: ch.startSeconds, endSeconds: ch.endSeconds, source: "MKV Chapter"))
+            }
+        }
+        return out
+    }
+
+    func jumpToNextChapter() {
+        guard !chapters.isEmpty else { return }
+        let now = currentTime
+        if let next = chapters.first(where: { $0.startSeconds > now + 1.0 }) {
+            commitSeek(to: next.startSeconds)
+            showHudToast("Chapter: \(next.title)")
+        }
+    }
+
+    func jumpToPreviousChapter() {
+        guard !chapters.isEmpty else { return }
+        let now = currentTime
+        if let prev = chapters.last(where: { $0.startSeconds < now - 2.5 }) {
+            commitSeek(to: prev.startSeconds)
+            showHudToast("Chapter: \(prev.title)")
+        } else if let first = chapters.first {
+            commitSeek(to: first.startSeconds)
+            showHudToast("Chapter: \(first.title)")
+        }
+    }
+
+    private func handleStreamFailure(_ message: String) {
+        let next = context.fallbackCandidates.first { cand in
+            guard let u = cand.url, !u.isEmpty else { return false }
+            return !attemptedFallbackURLs.contains(u)
+        }
+        if let next {
+            if settings.autoFailover {
+                errorMessage = "Stream failed (\(message)). Switching to fallback: \(next.quality) \(next.providerName)…"
+                onRequestPlayFallback?(next, context)
+            } else {
+                nextFailoverCandidate = next
+                errorMessage = "Stream failed: \(message)"
+            }
+        } else {
+            nextFailoverCandidate = nil
+            errorMessage = message
+        }
+    }
+
+    func triggerManualFailover() {
+        guard let next = nextFailoverCandidate else { return }
+        nextFailoverCandidate = nil
+        errorMessage = nil
+        onRequestPlayFallback?(next, context)
+    }
+
+    func toggleNightMode() {
+        nightMode.toggle()
+        settings.nightMode = nightMode
+        updateCurrentOutputPreset { $0.nightMode = nightMode }
+        guard let currentSession = session else { return }
+        let resumeAt = currentTime
+        let wasPlaying = isPlaying || player.timeControlStatus == .playing
+        isSeeking = true
+        statusMessage = nightMode ? "Enabling Night Mode (DRC)…" : "Restoring original audio…"
+
+        Task {
+            do {
+                let updated = try await proxy.seek(
+                    sessionId: currentSession.sessionId,
+                    positionSeconds: resumeAt,
+                    audioStreamIndex: selectedAudioIndex,
+                    dvP7Convert: currentSession.dvP7Convert,
+                    nightMode: nightMode,
+                    audioOffsetMs: audioOffsetMs
+                )
+                applySession(updated, autoPlay: wasPlaying)
+                statusMessage = nil
+                isSeeking = false
+            } catch {
+                isSeeking = false
+                statusMessage = nil
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func setAudioOffsetMs(_ ms: Int) {
+        let clamped = max(-500, min(500, ms))
+        guard clamped != audioOffsetMs else { return }
+        audioOffsetMs = clamped
+        updateCurrentOutputPreset { $0.audioOffsetMs = clamped }
+        guard let currentSession = session else { return }
+        let resumeAt = currentTime
+        let wasPlaying = isPlaying || player.timeControlStatus == .playing
+        isSeeking = true
+        statusMessage = clamped == 0 ? "Resetting audio sync…" : "Adjusting audio sync (\(clamped > 0 ? "+" : "")\(clamped) ms)…"
+
+        Task {
+            do {
+                let updated = try await proxy.seek(
+                    sessionId: currentSession.sessionId,
+                    positionSeconds: resumeAt,
+                    audioStreamIndex: selectedAudioIndex,
+                    dvP7Convert: currentSession.dvP7Convert,
+                    nightMode: nightMode,
+                    audioOffsetMs: clamped
+                )
+                applySession(updated, autoPlay: wasPlaying)
+                statusMessage = nil
+                isSeeking = false
+            } catch {
+                isSeeking = false
+                statusMessage = nil
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func setAspectMode(_ mode: VideoAspectMode) {
+        guard aspectMode != mode else {
+            showHudToast("Video Fit: \(mode.label)")
+            return
+        }
+        aspectMode = mode
+        showHudToast("Video Fit: \(mode.label)")
+    }
+
+    func cycleAspectMode() {
+        let modes = VideoAspectMode.allCases
+        let idx = modes.firstIndex(of: aspectMode) ?? 0
+        setAspectMode(modes[(idx + 1) % modes.count])
+    }
+
+    func beginSpeedBoost2x() {
+        guard preBoostPlaybackRate == nil, hasActiveSession, isPlaying else { return }
+        preBoostPlaybackRate = playbackRate
+        hudModel.isBoosted2x = true
+        player.rate = 2.0
+    }
+
+    func endSpeedBoost2x() {
+        guard let restore = preBoostPlaybackRate else {
+            hudModel.isBoosted2x = false
+            return
+        }
+        preBoostPlaybackRate = nil
+        hudModel.isBoosted2x = false
+        if isPlaying {
+            player.rate = restore
+        }
+    }
+
+    private func syncOverlayOpenToHUD() {
+        hudModel.setOverlayOpen(
+            showEpisodeDrawer || showSubtitleSheet || showStreamsDrawer || showWarningsPopover || showAudioPopover
+        )
+    }
+
+    func toggleNotchSafe() {
+        isNotchSafe.toggle()
+        showHudToast(isNotchSafe ? "Notch-Safe Fullscreen: On" : "Full Display Mode")
+    }
+
+    func sendScrobble(action: String) {
+        guard let imdbId = context.imdbId, duration > 30 else { return }
+        let pct = min(max((currentTime / duration) * 100.0, 0), 100)
+        if action == "pause" && abs(pct - lastScrobblePercent) < 0.5 { return }
+        lastScrobblePercent = pct
+        Task {
+            await proxy.sendScrobble(
+                action: action,
+                type: context.mediaType,
+                imdbId: imdbId,
+                title: context.title,
+                season: context.season,
+                episode: context.episode,
+                progressPercent: pct
+            )
+        }
+    }
+
+    func togglePlayPause() {
+        guard hasActiveSession else { return }
+        clearAutoResumeState()
+        if player.timeControlStatus == .playing {
+            player.pause()
+            saveWatchProgress(force: true)
+            sendScrobble(action: "pause")
+        } else {
+            player.play()
+            sendScrobble(action: "start")
+        }
+    }
+
+    // MARK: - Native macOS AirPods / Audio Output Integration
+
+    var currentOutputPreset: AudioOutputPreset {
+        audioMonitor.route.isWirelessHeadphones
+            ? settings.audioOutputPresets.airpods
+            : settings.audioOutputPresets.speakers
+    }
+
+    func setSpatialAudioMode(_ mode: SpatialAudioMode, persistPreset: Bool = true) {
+        settings.spatialAudioMode = mode.rawValue
+        applySpatialAudioToCurrentItem(mode)
+        if persistPreset {
+            updateCurrentOutputPreset { $0.spatialAudioMode = mode.rawValue }
+        }
+    }
+
+    func setPauseOnAirpodsDisconnect(_ enabled: Bool) {
+        settings.pauseOnAirpodsDisconnect = enabled
+        onSettingsChanged?(settings)
+    }
+
+    func setAutoResumeAirpods(_ enabled: Bool) {
+        settings.autoResumeAirpods = enabled
+        if !enabled { clearAutoResumeState() }
+        onSettingsChanged?(settings)
+    }
+
+    func setNightModeEnabled(_ enabled: Bool) {
+        guard enabled != nightMode else { return }
+        toggleNightMode()
+    }
+
+    private func applySpatialAudioToCurrentItem(_ mode: SpatialAudioMode? = nil) {
+        let resolved = mode ?? SpatialAudioMode.from(settings.spatialAudioMode)
+        if let item = player.currentItem {
+            item.allowedAudioSpatializationFormats = resolved.formats
+        }
+    }
+
+    private func updateCurrentOutputPreset(_ mutate: (inout AudioOutputPreset) -> Void) {
+        if audioMonitor.route.isWirelessHeadphones {
+            mutate(&settings.audioOutputPresets.airpods)
+        } else {
+            mutate(&settings.audioOutputPresets.speakers)
+        }
+        onSettingsChanged?(settings)
+    }
+
+    private func handleAudioRouteChange(from old: AudioOutputRoute, to new: AudioOutputRoute) {
+        let wasWireless = old.isWirelessHeadphones
+        let nowWireless = new.isWirelessHeadphones
+
+        if wasWireless && !nowWireless {
+            if settings.pauseOnAirpodsDisconnect,
+               player.timeControlStatus == .playing || isPlaying {
+                player.pause()
+                isPlaying = false
+                wasPlayingBeforeAirPodsDisconnect = true
+                pausedByAirPodsDisconnectAt = Date()
+                showHudToast(old.isAirPods ? "AirPods disconnected — Paused" : "Bluetooth audio disconnected — Paused")
+                scheduleAutoResumeExpiry()
+            }
+        } else if !wasWireless && nowWireless {
+            if settings.autoResumeAirpods,
+               let pausedAt = pausedByAirPodsDisconnectAt,
+               wasPlayingBeforeAirPodsDisconnect,
+               Date().timeIntervalSince(pausedAt) <= 60,
+               player.timeControlStatus != .playing {
+                player.play()
+                isPlaying = true
+                sendScrobble(action: "start")
+                showHudToast("Audio reconnected — Resumed")
+            }
+            clearAutoResumeState()
+        }
+
+        if wasWireless != nowWireless {
+            applyOutputPreset(for: new)
+        } else if old != new {
+            showHudToast("Audio: \(new.badgeText(spatialMode: SpatialAudioMode.from(settings.spatialAudioMode)))")
+        }
+    }
+
+    private func applyOutputPreset(for route: AudioOutputRoute) {
+        let preset = route.isWirelessHeadphones
+            ? settings.audioOutputPresets.airpods
+            : settings.audioOutputPresets.speakers
+        let mode = SpatialAudioMode.from(preset.spatialAudioMode)
+        settings.spatialAudioMode = mode.rawValue
+        applySpatialAudioToCurrentItem(mode)
+        audioOffsetMs = max(-500, min(500, preset.audioOffsetMs))
+        if nightMode != preset.nightMode {
+            // Night Mode is the only preset field that may need an ffmpeg toggle.
+            toggleNightMode()
+        }
+    }
+
+    private func scheduleAutoResumeExpiry() {
+        autoResumeTask?.cancel()
+        autoResumeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            if Task.isCancelled { return }
+            self?.clearAutoResumeState()
+        }
+    }
+
+    private func clearAutoResumeState() {
+        autoResumeTask?.cancel()
+        autoResumeTask = nil
+        pausedByAirPodsDisconnectAt = nil
+        wasPlayingBeforeAirPodsDisconnect = false
+    }
+
+    func toggleMute() {
+        isMuted.toggle()
+        player.isMuted = isMuted
+    }
+
+    func setVolume(_ value: Float) {
+        volume = min(max(value, 0), 1)
+        player.volume = volume
+        if volume > 0 && isMuted {
+            isMuted = false
+            player.isMuted = false
+        }
+    }
+
+    func skip(by deltaSeconds: Double) {
+        guard duration > 0 || !context.isHlsDirect else { return }
+        let target = min(max(currentTime + deltaSeconds, 0), duration > 0 ? max(0, duration - 1) : currentTime + deltaSeconds)
+        commitSeek(to: target)
+    }
+
+    func skipActiveSegment() {
+        guard let seg = activeSkipSegment else { return }
+        activeSkipSegment = nil
+        commitSeek(to: seg.endSeconds)
+    }
+
+    /// Checks if `targetSeconds` is already buffered inside `AVPlayerItem.loadedTimeRanges`
+    /// so we can seek instantaneously with zero backend / `ffmpeg` restart.
+    private func isBufferedInAVPlayer(_ targetSeconds: Double) -> Bool {
+        guard let item = player.currentItem else { return false }
+        let localTarget = targetSeconds - seekOffsetSeconds
+        guard localTarget >= -0.05 else { return false }
+        for val in item.loadedTimeRanges {
+            let range = val.timeRangeValue
+            let start = range.start.seconds
+            let end = start + range.duration.seconds
+            if start.isFinite && end.isFinite && localTarget >= start - 0.1 && localTarget <= end - 0.25 {
+                return true
+            }
+        }
+        return false
+    }
+
+    func scheduleDebouncedSeek(to targetSeconds: Double) {
+        pendingSeekTask?.cancel()
+        pendingSeekTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.commitSeek(to: targetSeconds)
+        }
+    }
+
+    func commitSeek(to targetSeconds: Double) {
+        pendingSeekTask?.cancel()
+        pendingSeekTask = nil
+        let clamped = max(0, duration > 0 ? min(targetSeconds, duration) : targetSeconds)
+
+        if context.isHlsDirect || session == nil || session?.playbackMode == "direct" {
+            let cm = CMTime(seconds: clamped, preferredTimescale: 600)
+            player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+            currentTime = clamped
+            isScrubbing = false
+            return
+        }
+
+        // Fast path: target is already inside AVPlayer's loaded buffer (zero ffmpeg restart).
+        if isBufferedInAVPlayer(clamped) {
+            let local = max(0, clamped - seekOffsetSeconds)
+            let cm = CMTime(seconds: local, preferredTimescale: 600)
+            player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+            currentTime = clamped
+            isScrubbing = false
+            statusMessage = nil
+            isSeeking = false
+            return
+        }
+
+        guard let currentSession = session else { return }
+        let wasPlaying = isPlaying || player.timeControlStatus == .playing
+
+        // Cancel any previous in-flight seek so rapid scrubbing never overlaps ffmpeg spawns.
+        activeSeekTask?.cancel()
+        isSeeking = true
+        isScrubbing = false
+        statusMessage = "Seeking to \(formatTime(clamped))…"
+        errorMessage = nil
+        currentTime = clamped
+
+        activeSeekTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let updated = try await self.proxy.seek(
+                    sessionId: currentSession.sessionId,
+                    positionSeconds: clamped,
+                    audioStreamIndex: self.selectedAudioIndex,
+                    dvP7Convert: currentSession.dvP7Convert,
+                    nightMode: self.nightMode,
+                    audioOffsetMs: self.audioOffsetMs
+                )
+                if Task.isCancelled { return }
+                if updated.reusedBuffer == true {
+                    let local = max(0, clamped - updated.seekOffsetSeconds)
+                    _ = await self.player.seek(
+                        to: CMTime(seconds: local, preferredTimescale: 600),
+                        toleranceBefore: .zero,
+                        toleranceAfter: .zero
+                    )
+                    self.session = updated
+                } else {
+                    self.applySession(updated, autoPlay: wasPlaying)
+                }
+                self.statusMessage = nil
+                self.isSeeking = false
+            } catch {
+                if Task.isCancelled { return }
+                self.isSeeking = false
+                self.statusMessage = nil
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func selectAudioTrack(_ streamIndex: Int) {
+        guard let currentSession = session, streamIndex != selectedAudioIndex else { return }
+        let resumeAt = currentTime
+        let wasPlaying = isPlaying || player.timeControlStatus == .playing
+        selectedAudioIndex = streamIndex
+        isSeeking = true
+        statusMessage = "Switching audio track…"
+        errorMessage = nil
+
+        Task {
+            do {
+                let updated = try await proxy.seek(
+                    sessionId: currentSession.sessionId,
+                    positionSeconds: resumeAt,
+                    audioStreamIndex: streamIndex,
+                    dvP7Convert: currentSession.dvP7Convert
+                )
+                applySession(updated, autoPlay: wasPlaying)
+                statusMessage = nil
+                isSeeking = false
+            } catch {
+                isSeeking = false
+                statusMessage = nil
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func toggleDvP7Conversion() {
+        guard let currentSession = session else { return }
+        let nextValue = !currentSession.dvP7Convert
+        let resumeAt = currentTime
+        let wasPlaying = isPlaying || player.timeControlStatus == .playing
+        isSeeking = true
+        statusMessage = nextValue ? "Converting DV P7 → P8.1…" : "Switching to HDR10 base layer…"
+
+        Task {
+            do {
+                let updated = try await proxy.seek(
+                    sessionId: currentSession.sessionId,
+                    positionSeconds: resumeAt,
+                    audioStreamIndex: selectedAudioIndex,
+                    dvP7Convert: nextValue
+                )
+                applySession(updated, autoPlay: wasPlaying)
+                statusMessage = nil
+                isSeeking = false
+            } catch {
+                isSeeking = false
+                statusMessage = nil
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - Subtitles
+
+    func selectSubtitleOff() {
+        selectedSubtitleID = "off"
+        subtitleCues = []
+        activeSubtitleText = nil
+    }
+
+    func selectEmbeddedSubtitle(_ stream: SubtitleStreamInfo) {
+        guard let currentSession = session else { return }
+        guard stream.isTextBased else {
+            errorMessage = "Image-based subtitles (\(stream.codec.uppercased())) cannot be converted to WebVTT."
+            return
+        }
+        selectedSubtitleID = "embedded:\(stream.streamIndex)"
+        isLoadingSubtitle = true
+        activeSubtitleText = nil
+        errorMessage = nil
+        Task {
+            do {
+                let vtt = try await proxy.fetchSubtitleVTT(
+                    sessionId: currentSession.sessionId,
+                    streamIndex: stream.streamIndex
+                )
+                subtitleCues = SubtitleParser.parse(vtt)
+                updateActiveSubtitle(at: currentTime)
+                isLoadingSubtitle = false
+            } catch {
+                isLoadingSubtitle = false
+                selectedSubtitleID = "off"
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func selectAddonSubtitle(_ sub: AddonSubtitle) {
+        selectedSubtitleID = "addon:\(sub.id)"
+        isLoadingSubtitle = true
+        activeSubtitleText = nil
+        errorMessage = nil
+        Task {
+            do {
+                let raw = try await proxy.fetchExternalSubtitle(url: sub.url)
+                subtitleCues = SubtitleParser.parse(raw)
+                updateActiveSubtitle(at: currentTime)
+                isLoadingSubtitle = false
+            } catch {
+                isLoadingSubtitle = false
+                selectedSubtitleID = "off"
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func loadExternalSubtitle() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Subtitle File (.srt or .vtt)"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        var types: [UTType] = [.plainText]
+        if let srt = UTType(filenameExtension: "srt") { types.insert(srt, at: 0) }
+        if let vtt = UTType(filenameExtension: "vtt") { types.insert(vtt, at: 0) }
+        panel.allowedContentTypes = types
+
+        guard panel.runModal() == .OK, let fileURL = panel.url else { return }
+        do {
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            subtitleCues = SubtitleParser.parse(content)
+            externalSubtitleName = fileURL.lastPathComponent
+            selectedSubtitleID = "external"
+            updateActiveSubtitle(at: currentTime)
+        } catch {
+            errorMessage = "Could not read subtitle file: \(error.localizedDescription)"
+        }
+    }
+
+    func adjustSubtitleOffset(by deltaMs: Double) {
+        subtitleOffsetMs = min(max(subtitleOffsetMs + deltaMs, -30_000), 30_000)
+        updateActiveSubtitle(at: currentTime)
+    }
+
+    private func updateActiveSubtitle(at time: Double) {
+        guard !subtitleCues.isEmpty else {
+            if activeSubtitleText != nil { activeSubtitleText = nil }
+            if activeSubtitleLine != nil { activeSubtitleLine = nil }
+            return
+        }
+        // Positive offset delays subtitles; subtract from lookup time.
+        let lookup = time - (subtitleOffsetMs / 1000.0)
+        let line = SubtitleParser.activeLine(in: subtitleCues, at: lookup)
+        if activeSubtitleLine != line {
+            activeSubtitleLine = line
+            activeSubtitleText = line?.text
+        }
+    }
+
+    // MARK: - Teardown & Progress
+
+    func stopAndClear() {
+        sendScrobble(action: "stop")
+        saveWatchProgress(force: true)
+        endSpeedBoost2x()
+        hudModel.teardown()
+        displayRefreshManager.restoreOriginalMode()
+        pipManager.detach()
+        nowPlaying.clear()
+        attemptedFallbackURLs.removeAll()
+        nextFailoverCandidate = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        itemCancellables.removeAll()
+        subtitleCues = []
+        activeSubtitleText = nil
+        currentTime = 0
+        duration = 0
+        seekOffsetSeconds = 0
+        chapters = []
+        skipSegments = []
+        activeSkipSegment = nil
+        showNextEpisodePrompt = false
+        showEpisodeDrawer = false
+        showSubtitleSheet = false
+        showStreamsDrawer = false
+        showAudioPopover = false
+        clearAutoResumeState()
+        statusMessage = nil
+        currentSourceURL = ""
+        p2pTelemetry.stop()
+        p2pPollTask?.cancel()
+        p2pPollTask = nil
+        pendingSeekTask?.cancel()
+        pendingSeekTask = nil
+        activeSeekTask?.cancel()
+        activeSeekTask = nil
+        sessionHealthTask?.cancel()
+        sessionHealthTask = nil
+        cancelNextEpisodePrewarm()
+        metricsTracker.reset()
+        statsModel.stop()
+        bitrateWarning = nil
+        belowRequiredSince = nil
+        recoveryRetriesUsed = 0
+        p2pStats = nil
+        playbackClock.currentTime = 0
+        playbackClock.duration = 0
+        playbackClock.isScrubbing = false
+        playbackClock.scrubValue = 0
+        updateStreamingPowerState(isActivePlaying: false, isBuffering: false)
+        if let oldID = session?.sessionId {
+            session = nil
+            Task { await proxy.deleteSession(sessionId: oldID) }
+        }
+    }
+
+    func switchToFallbackStream(_ candidate: StreamCandidate) {
+        let resumeAt = currentTime
+        showStreamsDrawer = false
+        var ctx = context
+        ctx.initialSeekSeconds = resumeAt
+        if let oldID = session?.sessionId {
+            session = nil
+            Task {
+                await proxy.deleteSession(sessionId: oldID)
+                await proxy.dropActiveTorrent()
+                self.onRequestPlayFallback?(candidate, ctx)
+            }
+        } else {
+            Task {
+                await proxy.dropActiveTorrent()
+                self.onRequestPlayFallback?(candidate, ctx)
+            }
+        }
+    }
+
+    func showHudToast(_ text: String) {
+        hudToast = text
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            if self?.hudToast == text {
+                self?.hudToast = nil
+            }
+        }
+    }
+
+    func cycleAudioTrack() {
+        // Fast path: zero-reload native HLS multi-audio switching via async loadMediaSelectionGroup.
+        if let item = player.currentItem {
+            Task { [weak self, weak item] in
+                guard let self, let item else { return }
+                if let group = try? await item.asset.loadMediaSelectionGroup(for: .audible),
+                   group.options.count > 1 {
+                    let current = item.currentMediaSelection.selectedMediaOption(in: group)
+                    let curIdx = current.flatMap { group.options.firstIndex(of: $0) } ?? 0
+                    let nextOpt = group.options[(curIdx + 1) % group.options.count]
+                    item.select(nextOpt, in: group)
+                    self.showHudToast("Audio: \(nextOpt.displayName) (instant)")
+                    return
+                }
+                guard let tracks = self.session?.probe.audioStreams, !tracks.isEmpty else { return }
+                let curIdx = tracks.firstIndex { $0.streamIndex == self.selectedAudioIndex } ?? 0
+                let next = tracks[(curIdx + 1) % tracks.count]
+                self.selectAudioTrack(next.streamIndex)
+                self.showHudToast("Audio: \(next.displayName)")
+            }
+            return
+        }
+        guard let tracks = session?.probe.audioStreams, !tracks.isEmpty else { return }
+        let curIdx = tracks.firstIndex { $0.streamIndex == selectedAudioIndex } ?? 0
+        let next = tracks[(curIdx + 1) % tracks.count]
+        selectAudioTrack(next.streamIndex)
+        showHudToast("Audio: \(next.displayName)")
+    }
+
+    func cycleSubtitleTrack() {
+        var ids: [String] = ["off"]
+        if let embedded = session?.probe.subtitleStreams {
+            for s in embedded where s.isTextBased {
+                ids.append("embedded:\(s.streamIndex)")
+            }
+        }
+        for s in addonSubtitles {
+            ids.append("addon:\(s.id)")
+        }
+        guard ids.count > 1 else {
+            showHudToast("Subtitles: None available")
+            return
+        }
+        let curIdx = ids.firstIndex(of: selectedSubtitleID) ?? 0
+        let nextID = ids[(curIdx + 1) % ids.count]
+        if nextID == "off" {
+            selectSubtitleOff()
+            showHudToast("Subtitles: Off")
+        } else if let idxStr = nextID.split(separator: ":").last,
+                  nextID.hasPrefix("embedded:"),
+                  let idx = Int(idxStr),
+                  let track = session?.probe.subtitleStreams.first(where: { $0.streamIndex == idx }) {
+            selectEmbeddedSubtitle(track)
+            showHudToast("Subtitles: \(track.displayName)")
+        } else if nextID.hasPrefix("addon:") {
+            let aid = String(nextID.dropFirst("addon:".count))
+            if let sub = addonSubtitles.first(where: { $0.id == aid }) {
+                selectAddonSubtitle(sub)
+                showHudToast("Subtitles: \(sub.lang.uppercased()) (\(sub.addonName))")
+            }
+        }
+    }
+
+    func nudgeSubtitleOffset(byMs delta: Double) {
+        let next = max(-5000, min(5000, subtitleOffsetMs + delta))
+        subtitleOffsetMs = next
+        updateActiveSubtitle(at: currentTime)
+        showHudToast(String(format: "Subtitle Sync: %@%.0f ms", next >= 0 ? "+" : "", next))
+    }
+
+    func adjustVolume(by delta: Float) {
+        let next = max(0, min(1, volume + delta))
+        volume = next
+        isMuted = next == 0
+        player.volume = next
+        showHudToast("Volume \(Int((next * 100).rounded()))%")
+    }
+
+    func adjustPlaybackRate(by delta: Float) {
+        let raw = max(0.5, min(2.0, playbackRate + delta))
+        // Snap cleanly to 1.0x when close.
+        let snapped = abs(raw - 1.0) < 0.06 ? 1.0 : (raw * 10).rounded() / 10
+        playbackRate = snapped
+        if isPlaying {
+            player.rate = snapped
+        }
+        showHudToast(String(format: "Speed %.2gx", snapped))
+    }
+
+    private func startP2PStatsPollingIfNeeded(for rawURL: String) {
+        p2pPollTask?.cancel()
+        p2pStats = nil
+        let lc = rawURL.lowercased()
+        let isP2P = (lc.hasPrefix("http://127.0.0.1:") || lc.hasPrefix("http://localhost:"))
+            && lc.contains("/stream")
+            && lc.contains("link=")
+        guard isP2P else { return }
+        p2pPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let fetched = await self.proxy.fetchTorrServerStats()
+                if Task.isCancelled { return }
+                self.p2pStats = fetched
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+        }
+    }
+
+    func shutdownSync() {
+        p2pTelemetry.stop()
+        p2pPollTask?.cancel()
+        p2pPollTask = nil
+        sessionHealthTask?.cancel()
+        sessionHealthTask = nil
+        cancelNextEpisodePrewarm()
+        metricsTracker.detach()
+        statsModel.stop()
+        updateStreamingPowerState(isActivePlaying: false, isBuffering: false)
+        endSpeedBoost2x()
+        hudModel.teardown()
+        displayRefreshManager.restoreOriginalMode()
+        player.pause()
+        if let obs = timeObserver {
+            player.removeTimeObserver(obs)
+            timeObserver = nil
+        }
+        if let oldID = session?.sessionId {
+            proxy.deleteSessionBlocking(sessionId: oldID)
+            session = nil
+        }
+        proxy.stopManagedProxy()
+    }
+
+    func formatTime(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+    }
+
+    private func applySession(_ newSession: SessionResponse, autoPlay: Bool) {
+        session = newSession
+        selectedAudioIndex = newSession.selectedAudioStreamIndex
+        seekOffsetSeconds = newSession.seekOffsetSeconds
+        chapters = newSession.probe.chapters
+        if let probedDuration = newSession.probe.durationSeconds {
+            duration = probedDuration
+            playbackClock.duration = probedDuration
+        }
+        currentTime = newSession.seekOffsetSeconds
+        playbackClock.currentTime = newSession.seekOffsetSeconds
+        if settings.matchFrameRate {
+            displayRefreshManager.matchDisplay(toFrameRate: newSession.probe.video?.frameRate)
+        }
+
+        guard let playlistURL = URL(string: newSession.playlistUrl) else {
+            errorMessage = "Proxy returned an invalid playlist URL."
+            return
+        }
+        playAVPlayerURL(playlistURL, autoPlay: autoPlay)
+        startSessionHealthWatchdog(sessionId: newSession.sessionId)
+        if showStatsForNerds {
+            statsModel.start(
+                proxy: proxy,
+                sessionId: newSession.sessionId,
+                player: player,
+                isBufferingProvider: { [weak self] in
+                    guard let self else { return false }
+                    return self.isLoading || self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                },
+                directPlayerProvider: { [weak self] in
+                    self?.isPlayerFetchingRemoteDirectly ?? false
+                }
+            )
+        }
+    }
+
+    func copyDiagnostics() {
+        Task { [weak self] in
+            guard let self else { return }
+            let ok = await DiagnosticsExporter.buildAndCopy(
+                proxy: self.proxy,
+                player: self.player,
+                metrics: self.metricsTracker
+            )
+            self.showHudToast(ok ? "Copied diagnostics to clipboard" : "Failed to copy diagnostics")
+        }
+    }
+
+    func cancelNextEpisodePrewarm() {
+        nextEpisodePrewarmTask?.cancel()
+        nextEpisodePrewarmTask = nil
+        if prewarmedTorrentActive {
+            prewarmedTorrentActive = false
+            Task { await proxy.dropActiveTorrent() }
+        }
+    }
+
+    private func startNextEpisodePrewarmIfNeeded() {
+        guard nextEpisodePrewarmTask == nil,
+              let nextEp = context.nextEpisode,
+              let imdbId = context.imdbId,
+              !imdbId.isEmpty
+        else { return }
+        nextEpisodePrewarmTask = Task { [weak self] in
+            guard let self else { return }
+            let resp = try? await self.proxy.fetchStreams(
+                type: self.context.mediaType,
+                imdbId: imdbId,
+                season: nextEp.season,
+                episode: nextEp.episode,
+                title: self.context.title
+            )
+            if Task.isCancelled { return }
+            guard let top = resp?.streams.first else { return }
+            if top.url == nil, let hash = top.infoHash, !hash.isEmpty, self.settings.torrserverEnabled {
+                let _ = try? await self.proxy.resolveMagnet(
+                    infoHash: hash,
+                    name: top.title,
+                    fileIdx: top.fileIdx,
+                    sources: top.sources ?? []
+                )
+                if Task.isCancelled {
+                    await self.proxy.dropActiveTorrent()
+                    return
+                }
+                self.prewarmedTorrentActive = true
+            }
+        }
+    }
+
+    private func startSessionHealthWatchdog(sessionId: String) {
+        sessionHealthTask?.cancel()
+        sessionHealthTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                guard self.session?.sessionId == sessionId,
+                      self.session?.playbackMode != "direct",
+                      !self.isSeeking,
+                      !self.isLoading
+                else { continue }
+
+                if let h = await self.proxy.fetchSessionHealth(sessionId: sessionId), !h.alive {
+                    await self.attemptCrashRecovery(sessionId: sessionId, reason: h.error)
+                    return
+                }
+            }
+        }
+    }
+
+    private func attemptCrashRecovery(sessionId: String, reason: String?) async {
+        guard recoveryRetriesUsed < 2 else {
+            handleStreamFailure(reason ?? "Stream process exited unexpectedly.")
+            return
+        }
+        recoveryRetriesUsed += 1
+        let backoffMs = UInt64(800 * recoveryRetriesUsed)
+        let resumeAt = currentTime
+        let wasPlaying = isPlaying || player.timeControlStatus == .playing
+        showHudToast("Reconnecting stream… (attempt \(recoveryRetriesUsed)/2)")
+        try? await Task.sleep(nanoseconds: backoffMs * 1_000_000)
+        if Task.isCancelled || session?.sessionId != sessionId { return }
+
+        do {
+            let updated = try await proxy.seek(
+                sessionId: sessionId,
+                positionSeconds: resumeAt,
+                audioStreamIndex: selectedAudioIndex,
+                dvP7Convert: session?.dvP7Convert,
+                nightMode: nightMode,
+                audioOffsetMs: audioOffsetMs
+            )
+            applySession(updated, autoPlay: wasPlaying)
+        } catch {
+            if recoveryRetriesUsed < 2 {
+                await attemptCrashRecovery(sessionId: sessionId, reason: error.localizedDescription)
+            } else {
+                handleStreamFailure(error.localizedDescription)
+            }
+        }
+    }
+
+    private func updateSmartPauseAndBitrateWatchdog() {
+        guard let item = player.currentItem else { return }
+
+        // Smart pause buffering: keep feeding the RAM ring while paused only when the
+        // user enabled "Pre-buffer in RAM while paused".
+        let paused = player.timeControlStatus == .paused
+        let shouldBufferWhilePaused = paused && settings.prebufferWhilePaused
+        if item.canUseNetworkResourcesForLiveStreamingWhilePaused != shouldBufferWhilePaused {
+            item.canUseNetworkResourcesForLiveStreamingWhilePaused = shouldBufferWhilePaused
+        }
+
+        // Live bitrate watchdog: uses the user's AVPlayer forward buffer as baseline and
+        // escalates to at least 45s if live throughput stays below 1.2x required for >5s.
+        let configuredForward = Double(max(15, settings.avplayerForwardBufferSec))
+        guard let reqBps = session?.requiredBps, reqBps > 0,
+              let liveBps = p2pTelemetry.stats?.downloadSpeedBps,
+              p2pTelemetry.isActiveP2P
+        else {
+            if bitrateWarning != nil { bitrateWarning = nil }
+            if item.preferredForwardBufferDuration != configuredForward {
+                item.preferredForwardBufferDuration = configuredForward
+            }
+            return
+        }
+
+        if liveBps < reqBps * 1.2 {
+            let start = belowRequiredSince ?? Date()
+            if belowRequiredSince == nil { belowRequiredSince = start }
+            if Date().timeIntervalSince(start) > 5.0 {
+                let reqMb = reqBps / (1024.0 * 1024.0)
+                let gotMb = liveBps / (1024.0 * 1024.0)
+                bitrateWarning = String(format: "Needs ~%.1f MB/s • Getting %.1f MB/s", reqMb, gotMb)
+                let escalatedForward = max(configuredForward, 45.0)
+                if item.preferredForwardBufferDuration != escalatedForward {
+                    item.preferredForwardBufferDuration = escalatedForward
+                }
+            }
+        } else {
+            belowRequiredSince = nil
+            if bitrateWarning != nil { bitrateWarning = nil }
+            if item.preferredForwardBufferDuration != configuredForward {
+                item.preferredForwardBufferDuration = configuredForward
+            }
+        }
+    }
+
+    private func playAVPlayerURL(_ url: URL, autoPlay: Bool) {
+        itemCancellables.removeAll()
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = Double(max(15, settings.avplayerForwardBufferSec))
+        item.allowedAudioSpatializationFormats = SpatialAudioMode.from(settings.spatialAudioMode).formats
+
+        item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] status in
+                guard let self, let item else { return }
+                switch status {
+                case .readyToPlay:
+                    let d = item.duration.seconds
+                    if self.context.isHlsDirect && d.isFinite && d > 0 {
+                        self.duration = d
+                    }
+                case .failed:
+                    let baseErr = item.error as NSError?
+                    let logComment = item.errorLog()?.events.last?.errorComment
+                    let detail = [
+                        baseErr?.localizedDescription,
+                        baseErr?.localizedFailureReason,
+                        logComment,
+                    ]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " — ")
+                    let codeNote = baseErr.map { " (\($0.domain) \($0.code))" } ?? ""
+                    self.errorMessage = (detail.isEmpty ? "AVPlayer failed to load the HLS stream." : detail) + codeNote
+                default:
+                    break
+                }
+            }
+            .store(in: &itemCancellables)
+
+        player.replaceCurrentItem(with: item)
+        metricsTracker.attach(to: item)
+        if autoPlay {
+            player.play()
+        }
+    }
+
+    private func setupPlayerObservers() {
+        player.publisher(for: \.timeControlStatus)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] status in
+                guard let self else { return }
+                let playing = (status == .playing)
+                let waiting = (status == .waitingToPlayAtSpecifiedRate)
+                self.isPlaying = playing
+                self.updateStreamingPowerState(isActivePlaying: playing, isBuffering: waiting || self.isLoading)
+                if waiting {
+                    let reason = self.player.reasonForWaitingToPlay?.rawValue ?? "unknown"
+                    let ev = self.player.currentItem?.accessLog()?.events.last
+                    let stalls = ev?.numberOfStalls ?? 0
+                    let dropped = ev?.numberOfDroppedVideoFrames ?? 0
+                    NSLog("[AVPlayer] waiting reason=%@ t=%.2fs stalls=%d dropped=%d", reason, self.currentTime, stalls, dropped)
+                }
+            }
+            .store(in: &cancellables)
+
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let localSeconds = time.seconds.isFinite ? max(0, time.seconds) : 0
+                let absolute = self.seekOffsetSeconds + localSeconds
+                if !self.playbackClock.isScrubbing && !self.isScrubbing && !self.isSeeking {
+                    self.playbackClock.currentTime = absolute
+                    self.currentTime = absolute
+                }
+                if self.playbackClock.duration != self.duration {
+                    self.playbackClock.duration = self.duration
+                }
+                self.updateActiveSubtitle(at: absolute)
+                self.evaluateSkipSegments(at: absolute)
+                self.evaluateNextEpisodePrompt(at: absolute)
+                self.updateSmartPauseAndBitrateWatchdog()
+                self.saveWatchProgress(force: false)
+                if self.hasActiveSession {
+                    let sub = self.context.season != nil && self.context.episode != nil
+                        ? "S\(self.context.season!)E\(self.context.episode!) · \(self.context.episodeTitle ?? "")"
+                        : self.session?.probe.video?.dynamicRangeBadge
+                    self.nowPlaying.update(
+                        title: self.context.title,
+                        subtitle: sub,
+                        artworkURL: self.context.poster,
+                        elapsed: absolute,
+                        duration: self.duration,
+                        isPlaying: self.isPlaying
+                    )
+                }
+            }
+        }
+    }
+
+    private func evaluateSkipSegments(at time: Double) {
+        guard !skipSegments.isEmpty else {
+            activeSkipSegment = nil
+            return
+        }
+        if let match = skipSegments.first(where: { time >= $0.startSeconds && time < ($0.endSeconds - 1.0) }) {
+            let shouldAuto =
+                (match.kind == "intro" && settings.autoSkipIntro) ||
+                (match.kind == "recap" && settings.autoSkipRecap) ||
+                ((match.kind == "outro" || match.kind == "credits") && settings.autoSkipOutro)
+            if shouldAuto && !autoSkippedIDs.contains(match.id) && !isSeeking {
+                autoSkippedIDs.insert(match.id)
+                activeSkipSegment = nil
+                commitSeek(to: match.endSeconds)
+                return
+            }
+            if activeSkipSegment != match {
+                activeSkipSegment = match
+            }
+        } else if activeSkipSegment != nil {
+            activeSkipSegment = nil
+        }
+    }
+
+    private func evaluateNextEpisodePrompt(at time: Double) {
+        guard duration > 60, context.nextEpisode != nil else {
+            if showNextEpisodePrompt { showNextEpisodePrompt = false }
+            return
+        }
+        let nearEnd = (duration - time) <= 35
+        if nearEnd != showNextEpisodePrompt {
+            showNextEpisodePrompt = nearEnd
+            if nearEnd {
+                startNextEpisodePrewarmIfNeeded()
+            } else {
+                cancelNextEpisodePrewarm()
+            }
+        }
+    }
+
+    private func saveWatchProgress(force: Bool) {
+        guard let imdbId = context.imdbId, duration > 30, currentTime > 10 else { return }
+        if !force && abs(currentTime - lastProgressSaveAt) < 12 { return }
+        lastProgressSaveAt = currentTime
+
+        let key = (context.season != nil && context.episode != nil)
+            ? "\(imdbId):\(context.season!):\(context.episode!)"
+            : imdbId
+        let progress = WatchProgress(
+            key: key,
+            imdbId: imdbId,
+            type: context.mediaType,
+            title: context.title,
+            episodeTitle: context.episodeTitle,
+            poster: context.poster,
+            season: context.season,
+            episode: context.episode,
+            positionSeconds: currentTime,
+            durationSeconds: duration,
+            streamUrl: currentSourceURL.isEmpty ? nil : currentSourceURL,
+            updatedAt: 0
+        )
+        Task {
+            await proxy.saveContinueWatching(progress)
+        }
+    }
+
+    private func isStreamableURL(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        return lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("file://")
+    }
+}

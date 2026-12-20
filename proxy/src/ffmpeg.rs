@@ -1,0 +1,1043 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+
+use crate::error::ApiError;
+use crate::probe::{
+    is_http_url, AudioAction, AudioStreamInfo, VideoRemuxMode, VideoStreamInfo,
+};
+use crate::store::AudioFallbackMode;
+
+pub fn format_ffmpeg_headers(headers: &HashMap<String, String>) -> Option<String> {
+    if headers.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (k, v) in headers {
+        let key = k.replace(['\r', '\n'], "").trim().to_string();
+        let val = v.replace(['\r', '\n'], "").trim().to_string();
+        if !key.is_empty() && !val.is_empty() {
+            out.push_str(&key);
+            out.push_str(": ");
+            out.push_str(&val);
+            out.push_str("\r\n");
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolPaths {
+    pub ffmpeg: Option<PathBuf>,
+    pub ffprobe: Option<PathBuf>,
+    pub dovi_tool: Option<PathBuf>,
+    pub dovi_rpu_available: bool,
+    pub ffmpeg_version: Option<String>,
+}
+
+impl ToolPaths {
+    pub fn discover() -> Self {
+        let ffmpeg = find_binary("ffmpeg");
+        let ffprobe = find_binary("ffprobe");
+        let dovi_tool = find_binary("dovi_tool");
+        let (dovi_rpu_available, ffmpeg_version) = match ffmpeg.as_deref() {
+            Some(bin) => (detect_dovi_rpu_bsf(bin), detect_ffmpeg_version(bin)),
+            None => (false, None),
+        };
+        Self {
+            ffmpeg,
+            ffprobe,
+            dovi_tool,
+            dovi_rpu_available,
+            ffmpeg_version,
+        }
+    }
+
+    pub fn require_ffmpeg(&self) -> Result<&Path, ApiError> {
+        self.ffmpeg.as_deref().ok_or_else(|| {
+            ApiError::service_unavailable(
+                "missing_ffmpeg",
+                "ffmpeg was not found on PATH or /opt/homebrew/bin. Install it with: brew install ffmpeg",
+            )
+        })
+    }
+}
+
+fn detect_dovi_rpu_bsf(ffmpeg: &Path) -> bool {
+    std::process::Command::new(ffmpeg)
+        .arg("-bsfs")
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line.trim() == "dovi_rpu")
+        })
+        .unwrap_or(false)
+}
+
+fn detect_ffmpeg_version(ffmpeg: &Path) -> Option<String> {
+    let out = std::process::Command::new(ffmpeg).arg("-version").output().ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn find_binary(name: &str) -> Option<PathBuf> {
+    // 1. Check bundled binaries inside PrismPlayer.app first (zero-config, no Homebrew needed).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(macos_dir) = exe.parent() {
+            if let Some(contents_dir) = macos_dir.parent() {
+                for rel in [
+                    format!("Resources/bin/{name}"),
+                    format!("Resources/{name}"),
+                    format!("Helpers/{name}"),
+                ] {
+                    let candidate = contents_dir.join(rel);
+                    if is_executable(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    // 2. Check PATH.
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    // 3. Check common macOS Homebrew locations even if launched from a GUI app bundle.
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        let candidate = Path::new(dir).join(name);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111 != 0),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+const MAX_STDERR_LINES: usize = 40;
+
+/// Holds one or more child processes for a single remux pipeline so all can be
+/// terminated cleanly on seek, session replacement, or shutdown.
+pub struct RemuxProcess {
+    pub(crate) children: Vec<Child>,
+    pub log_path: Option<PathBuf>,
+    stderr_lines: Arc<StdMutex<VecDeque<String>>>,
+    pub command_summary: String,
+}
+
+impl RemuxProcess {
+    pub async fn kill_all(&mut self) {
+        for child in &mut self.children {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        self.children.clear();
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(child: Child, log_path: Option<PathBuf>, command_summary: &str) -> Self {
+        Self {
+            children: vec![child],
+            log_path,
+            stderr_lines: Arc::new(StdMutex::new(VecDeque::new())),
+            command_summary: command_summary.to_string(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn recent_stderr(&self) -> Vec<String> {
+        self.stderr_lines
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn try_exit_status(&mut self) -> Option<String> {
+        let last = self.children.last_mut()?;
+        match last.try_wait() {
+            Ok(Some(status)) => {
+                let tail = self.read_stderr_tail(400);
+                if tail.is_empty() {
+                    Some(format!("ffmpeg exited with {status}"))
+                } else {
+                    Some(format!("ffmpeg exited with {status}: {tail}"))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn try_exit_code(&mut self) -> Option<std::process::ExitStatus> {
+        let last = self.children.last_mut()?;
+        match last.try_wait() {
+            Ok(Some(status)) => Some(status),
+            _ => None,
+        }
+    }
+
+    /// Awaits the exit of the primary (last) child process for use inside `tokio::select!`.
+    pub async fn wait_for_exit(&mut self) -> Option<std::process::ExitStatus> {
+        let last = self.children.last_mut()?;
+        last.wait().await.ok()
+    }
+
+    pub fn log_failure_context(&self, reason: &str) {
+        eprintln!("[ffmpeg] FAILURE: {reason}");
+        eprintln!("[ffmpeg] command: {}", self.command_summary);
+        let lines = self.recent_stderr();
+        if lines.is_empty() {
+            eprintln!("[ffmpeg] stderr: (empty)");
+        } else {
+            eprintln!("[ffmpeg] stderr (last {} lines):", lines.len());
+            for line in lines {
+                eprintln!("[ffmpeg]   {line}");
+            }
+        }
+    }
+
+    pub(crate) fn read_stderr_tail(&self, max_chars: usize) -> String {
+        let from_mem = self
+            .stderr_lines
+            .lock()
+            .map(|g| g.iter().cloned().collect::<Vec<_>>().join(" | "))
+            .unwrap_or_default();
+        let text = if !from_mem.trim().is_empty() {
+            from_mem
+        } else if let Some(ref p) = self.log_path {
+            read_log_tail(p, max_chars)
+        } else {
+            String::new()
+        };
+        let trimmed = text.trim();
+        if trimmed.len() <= max_chars {
+            trimmed.to_string()
+        } else {
+            let start = trimmed
+                .char_indices()
+                .rev()
+                .nth(max_chars)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            trimmed[start..].to_string()
+        }
+    }
+}
+
+fn spawn_stderr_collector(child: &mut Child, buf: Arc<StdMutex<VecDeque<String>>>) {
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(mut g) = buf.lock() {
+                        if g.len() >= MAX_STDERR_LINES {
+                            g.pop_front();
+                        }
+                        g.push_back(trimmed.to_string());
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn read_log_tail(path: &Path, max_chars: usize) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.len() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let start = trimmed
+            .char_indices()
+            .rev()
+            .nth(max_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        trimmed[start..].to_string()
+    }
+}
+
+fn log_ffmpeg_version_once(ffmpeg: &Path) {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        if let Ok(out) = std::process::Command::new(ffmpeg).arg("-version").output() {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("unknown")
+                .to_string();
+            eprintln!("[ffmpeg] version: {line}");
+        }
+    });
+}
+
+fn open_stderr_stdio(log_path: &Path) -> Stdio {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null())
+}
+
+pub enum RemuxOutput<'a> {
+    #[allow(dead_code)]
+    Disk(&'a Path),
+    /// Base URL for HTTP `PUT` into the in-memory HLS ring buffer (no trailing slash).
+    HttpPut(&'a str),
+}
+
+pub struct RemuxConfig<'a> {
+    pub url: &'a str,
+    pub headers: &'a HashMap<String, String>,
+    pub output: RemuxOutput<'a>,
+    pub seek_seconds: f64,
+    pub video: &'a VideoStreamInfo,
+    pub audio: Option<&'a AudioStreamInfo>,
+    pub audio_fallback: &'a AudioFallbackMode,
+    pub night_mode: bool,
+    pub convert_dv_p7: bool,
+    pub dovi_rpu_available: bool,
+    pub audio_offset_ms: i32,
+}
+
+/// Selects up to 3 distinct-language `AVPlayer`-compatible (`AudioAction::Copy`) audio tracks,
+/// always putting `preferred_idx` first so zero-reload HLS multi-audio switching works natively.
+#[allow(dead_code)]
+pub fn select_compatible_audio_tracks<'a>(
+    audio_streams: &'a [AudioStreamInfo],
+    preferred_idx: Option<usize>,
+) -> Vec<&'a AudioStreamInfo> {
+    let mut out: Vec<&'a AudioStreamInfo> = Vec::new();
+    let mut seen_langs = std::collections::HashSet::new();
+
+    if let Some(pref) = preferred_idx {
+        if let Some(t) = audio_streams
+            .iter()
+            .find(|a| a.stream_index == pref && matches!(a.action, AudioAction::Copy))
+        {
+            let lang = t.language.as_deref().unwrap_or("und").to_ascii_lowercase();
+            seen_langs.insert(lang);
+            out.push(t);
+        }
+    }
+
+    for t in audio_streams {
+        if out.len() >= 3 {
+            break;
+        }
+        if !matches!(t.action, AudioAction::Copy) {
+            continue;
+        }
+        if out.iter().any(|x| x.stream_index == t.stream_index) {
+            continue;
+        }
+        let lang = t.language.as_deref().unwrap_or("und").to_ascii_lowercase();
+        if seen_langs.insert(lang) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Builds an HLS v7 master playlist declaring `EXT-X-MEDIA:TYPE=AUDIO` renditions
+/// for compatible multi-audio tracks sharing the same `tfdt` origin.
+#[allow(dead_code)]
+pub fn build_multi_audio_hls_master_playlist(
+    tracks: &[&AudioStreamInfo],
+    video_bandwidth_bps: u64,
+    codecs: &str,
+    resolution: Option<(u32, u32)>,
+) -> String {
+    let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+    for (i, t) in tracks.iter().enumerate() {
+        let lang = t.language.as_deref().unwrap_or("und");
+        let name = t.title.as_deref().unwrap_or(&t.display_name).replace('"', "'");
+        let is_default = if i == 0 { "YES" } else { "NO" };
+        out.push_str(&format!(
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"{name}\",LANGUAGE=\"{lang}\",DEFAULT={is_default},AUTOSELECT=YES,URI=\"audio_{i}/playlist.m3u8\"\n"
+        ));
+    }
+    let res_attr = match resolution {
+        Some((w, h)) if w > 0 && h > 0 => format!(",RESOLUTION={w}x{h}"),
+        _ => String::new(),
+    };
+    out.push_str(&format!(
+        "#EXT-X-STREAM-INF:BANDWIDTH={video_bandwidth_bps},CODECS=\"{codecs}\",AUDIO=\"audio\"{res_attr}\nvideo/playlist.m3u8\n"
+    ));
+    out
+}
+
+/// Builds the `-var_stream_map` argument mapping video (`v:0`) and up to 3 audio streams.
+#[allow(dead_code)]
+pub fn build_multi_audio_var_stream_map(track_count: usize) -> String {
+    let mut parts = vec!["v:0,agroup:audio".to_string()];
+    for i in 0..track_count {
+        parts.push(format!("a:{i},agroup:audio,name:audio_{i}"));
+    }
+    parts.join(" ")
+}
+
+/// Shared fMP4 HLS muxer flags (kept for synthetic MKV A/V sync tests and offline workflows).
+#[allow(dead_code)]
+pub(crate) fn build_hls_output_args(playlist_path: &Path, segment_pattern: &Path) -> Vec<String> {
+    vec![
+        "-avoid_negative_ts".to_string(),
+        "make_zero".to_string(),
+        "-f".to_string(),
+        "hls".to_string(),
+        "-hls_segment_type".to_string(),
+        "fmp4".to_string(),
+        "-hls_segment_options".to_string(),
+        "movflags=+frag_discont+skip_sidx".to_string(),
+        "-hls_playlist_type".to_string(),
+        "event".to_string(),
+        "-hls_time".to_string(),
+        "6".to_string(),
+        "-hls_list_size".to_string(),
+        "0".to_string(),
+        "-hls_flags".to_string(),
+        "independent_segments+temp_file".to_string(),
+        "-hls_fmp4_init_filename".to_string(),
+        "init.mp4".to_string(),
+        "-hls_segment_filename".to_string(),
+        segment_pattern
+            .to_str()
+            .unwrap_or("seg_%05d.m4s")
+            .to_string(),
+        playlist_path
+            .to_str()
+            .unwrap_or("playlist.m3u8")
+            .to_string(),
+    ]
+}
+
+/// Zero-SSD-wear fMP4 HLS muxer flags targeting our loopback HTTP `PUT` ring buffer.
+/// Omits `temp_file` because HTTP `PUT` cannot rename `.tmp` files; `axum` commits
+/// each segment atomically into RAM only after the full `PUT` body finishes.
+pub(crate) fn build_hls_put_output_args(base_put_url: &str) -> Vec<String> {
+    let base = base_put_url.trim_end_matches('/');
+    vec![
+        "-avoid_negative_ts".to_string(),
+        "make_zero".to_string(),
+        "-f".to_string(),
+        "hls".to_string(),
+        "-hls_segment_type".to_string(),
+        "fmp4".to_string(),
+        "-hls_segment_options".to_string(),
+        "movflags=+frag_discont+skip_sidx".to_string(),
+        "-hls_playlist_type".to_string(),
+        "event".to_string(),
+        "-hls_time".to_string(),
+        "6".to_string(),
+        "-hls_list_size".to_string(),
+        "0".to_string(),
+        "-hls_flags".to_string(),
+        "independent_segments".to_string(),
+        "-method".to_string(),
+        "PUT".to_string(),
+        "-http_persistent".to_string(),
+        "0".to_string(),
+        "-hls_fmp4_init_filename".to_string(),
+        "init.mp4".to_string(),
+        "-hls_segment_filename".to_string(),
+        format!("{base}/seg_%05d.m4s"),
+        format!("{base}/playlist.m3u8"),
+    ]
+}
+
+/// Multi-audio fMP4 HLS muxer flags using `-var_stream_map` targeting our loopback
+/// HTTP `PUT` ring buffer with per-rendition init and segment URLs.
+#[allow(dead_code)]
+pub(crate) fn build_hls_put_multi_audio_output_args(
+    base_put_url: &str,
+    var_stream_map: &str,
+) -> Vec<String> {
+    let base = base_put_url.trim_end_matches('/');
+    vec![
+        "-avoid_negative_ts".to_string(),
+        "make_zero".to_string(),
+        "-f".to_string(),
+        "hls".to_string(),
+        "-hls_segment_type".to_string(),
+        "fmp4".to_string(),
+        "-hls_segment_options".to_string(),
+        "movflags=+frag_discont+skip_sidx".to_string(),
+        "-hls_playlist_type".to_string(),
+        "event".to_string(),
+        "-hls_time".to_string(),
+        "6".to_string(),
+        "-hls_list_size".to_string(),
+        "0".to_string(),
+        "-hls_flags".to_string(),
+        "independent_segments".to_string(),
+        "-method".to_string(),
+        "PUT".to_string(),
+        "-http_persistent".to_string(),
+        "0".to_string(),
+        "-master_pl_name".to_string(),
+        "master.m3u8".to_string(),
+        "-var_stream_map".to_string(),
+        var_stream_map.to_string(),
+        "-hls_fmp4_init_filename".to_string(),
+        "init_%v.mp4".to_string(),
+        "-hls_segment_filename".to_string(),
+        format!("{base}/seg_%v_%05d.m4s"),
+        format!("{base}/stream_%v.m3u8"),
+    ]
+}
+
+/// Builds the input + seek + copy/audio arguments for a single-input or offset-audio remux.
+/// Exposed as `pub(crate)` for unit testing exact CLI flag generation.
+pub(crate) fn build_remux_input_and_codec_args(cfg: &RemuxConfig<'_>) -> Vec<String> {
+    let mut args = Vec::new();
+    let is_p2p = crate::debrid::is_torrserver_stream_url(cfg.url);
+    args.extend(["-hide_banner", "-loglevel", "warning", "-nostdin"].map(String::from));
+    if is_p2p {
+        args.extend(["-probesize", "8M", "-analyzeduration", "4000000"].map(String::from));
+    }
+
+    let push_http_opts = |out: &mut Vec<String>| {
+        if is_http_url(cfg.url) {
+            if let Some(hdr_str) = format_ffmpeg_headers(cfg.headers) {
+                out.push("-headers".to_string());
+                out.push(hdr_str);
+            }
+            let rw_timeout = if is_p2p { "45000000" } else { "15000000" };
+            out.extend([
+                "-reconnect".to_string(),
+                "1".to_string(),
+                "-reconnect_streamed".to_string(),
+                "1".to_string(),
+                "-reconnect_delay_max".to_string(),
+                "3".to_string(),
+                "-rw_timeout".to_string(),
+                rw_timeout.to_string(),
+            ]);
+        }
+    };
+
+    let offset_ms = cfg.audio_offset_ms.clamp(-500, 500);
+    let seeking = cfg.seek_seconds > 0.05;
+
+    // Input 0: video (and audio when offset_ms == 0).
+    push_http_opts(&mut args);
+    if seeking {
+        args.push("-ss".to_string());
+        args.push(format!("{:.3}", cfg.seek_seconds));
+    }
+    args.push("-i".to_string());
+    args.push(cfg.url.to_string());
+
+    // Optional Input 1: same source with -itsoffset applied strictly to the audio track.
+    let use_offset_input = offset_ms != 0 && cfg.audio.is_some();
+    if use_offset_input {
+        push_http_opts(&mut args);
+        if seeking {
+            args.push("-ss".to_string());
+            args.push(format!("{:.3}", cfg.seek_seconds));
+        }
+        args.push("-itsoffset".to_string());
+        args.push(format!("{:.3}", offset_ms as f64 / 1000.0));
+        args.push("-i".to_string());
+        args.push(cfg.url.to_string());
+    }
+
+    // Keep video and audio anchored cleanly to the same keyframe PTS origin after seeking.
+    if seeking {
+        args.push("-copyts".to_string());
+        args.push("-start_at_zero".to_string());
+    }
+
+    args.push("-map".to_string());
+    args.push(format!("0:{}", cfg.video.stream_index));
+    if let Some(audio) = cfg.audio {
+        let input_idx = if use_offset_input { 1 } else { 0 };
+        args.push("-map".to_string());
+        args.push(format!("{input_idx}:{}", audio.stream_index));
+    }
+    args.extend(["-sn", "-dn"].map(String::from));
+
+    match cfg.video.remux_strategy.mode {
+        VideoRemuxMode::CopyDvDvh1 => {
+            args.extend(["-c:v", "copy", "-tag:v", "dvh1", "-strict", "unofficial"].map(String::from));
+        }
+        VideoRemuxMode::CopyDvP7StripHdr10 | VideoRemuxMode::CopyDvP7ConvertP81 => {
+            args.extend(["-c:v", "copy"].map(String::from));
+            if cfg.dovi_rpu_available {
+                args.extend(["-bsf:v", "dovi_rpu=strip=1"].map(String::from));
+            }
+            args.extend(["-tag:v", "hvc1"].map(String::from));
+        }
+        VideoRemuxMode::CopyHdr10Hvc1 | VideoRemuxMode::CopyHlgHvc1 => {
+            args.extend(["-c:v", "copy", "-tag:v", "hvc1"].map(String::from));
+        }
+        VideoRemuxMode::CopyStandard => {
+            args.extend(["-c:v", "copy"].map(String::from));
+            if let Some(tag) = &cfg.video.remux_strategy.tag {
+                args.push("-tag:v".to_string());
+                args.push(tag.clone());
+            }
+        }
+        VideoRemuxMode::TranscodeVideoToolbox => {
+            let bitrate = if cfg.video.width >= 3800 || cfg.video.height >= 2000 {
+                "18M"
+            } else if cfg.video.width >= 1900 || cfg.video.height >= 1000 {
+                "8M"
+            } else {
+                "4M"
+            };
+            args.extend(
+                [
+                    "-c:v",
+                    "hevc_videotoolbox",
+                    "-tag:v",
+                    "hvc1",
+                    "-b:v",
+                    bitrate,
+                ]
+                .map(String::from),
+            );
+        }
+    }
+
+    args.extend(build_audio_args_vec(cfg.audio, cfg.audio_fallback, cfg.night_mode));
+    args
+}
+
+pub fn spawn_remux(tools: &ToolPaths, cfg: RemuxConfig<'_>) -> Result<RemuxProcess, ApiError> {
+    let ffmpeg = tools.require_ffmpeg()?;
+    let output_args = match cfg.output {
+        RemuxOutput::Disk(dir) => {
+            let playlist_path = dir.join("playlist.m3u8");
+            let segment_pattern = dir.join("seg_%05d.m4s");
+            build_hls_output_args(&playlist_path, &segment_pattern)
+        }
+        RemuxOutput::HttpPut(base_url) => build_hls_put_output_args(base_url),
+    };
+
+    let use_dovi_pipe = cfg.convert_dv_p7
+        && matches!(
+            cfg.video.remux_strategy.mode,
+            VideoRemuxMode::CopyDvP7ConvertP81 | VideoRemuxMode::CopyDvP7StripHdr10
+        )
+        && tools.dovi_tool.is_some();
+
+    if use_dovi_pipe {
+        return spawn_dv_p7_convert_pipeline(
+            ffmpeg,
+            tools.dovi_tool.as_deref().unwrap(),
+            &cfg,
+            output_args,
+        );
+    }
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(build_remux_input_and_codec_args(&cfg));
+    cmd.args(output_args);
+
+    let summary = format_command_summary(ffmpeg, &cmd);
+    let log_path = match cfg.output {
+        RemuxOutput::Disk(dir) => Some(dir.join("ffmpeg.log")),
+        RemuxOutput::HttpPut(_) => None,
+    };
+    log_ffmpeg_version_once(ffmpeg);
+    eprintln!("[ffmpeg] spawned: {summary}");
+
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).kill_on_drop(true);
+    let stderr_lines = Arc::new(StdMutex::new(VecDeque::with_capacity(60)));
+    if let Some(ref lp) = log_path {
+        cmd.stderr(open_stderr_stdio(lp));
+    } else {
+        cmd.stderr(Stdio::piped());
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        ApiError::internal("ffmpeg_spawn_failed", format!("Failed to spawn ffmpeg: {err}"))
+    })?;
+    if log_path.is_none() {
+        spawn_stderr_collector(&mut child, stderr_lines.clone());
+    }
+
+    Ok(RemuxProcess {
+        children: vec![child],
+        log_path,
+        stderr_lines,
+        command_summary: summary,
+    })
+}
+
+/// Optional live DV Profile 7 -> Profile 8.1 conversion pipeline when `dovi_tool` is installed:
+/// ffmpeg (demux HEVC Annex B) | dovi_tool -m 2 convert --discard - -o - | ffmpeg (mux fMP4 HLS with audio).
+fn spawn_dv_p7_convert_pipeline(
+    ffmpeg: &Path,
+    dovi_tool: &Path,
+    cfg: &RemuxConfig<'_>,
+    output_args: Vec<String>,
+) -> Result<RemuxProcess, ApiError> {
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+
+    // Create OS pipes for video flow: demux -> dovi_tool -> mux.
+    let (demux_out, dovi_in) = make_pipe()?;
+    let (dovi_out, mux_in) = make_pipe()?;
+
+    let log_path = match cfg.output {
+        RemuxOutput::Disk(dir) => Some(dir.join("ffmpeg.log")),
+        RemuxOutput::HttpPut(_) => None,
+    };
+    let stderr_lines = Arc::new(StdMutex::new(VecDeque::with_capacity(60)));
+    let stderr_for = || match &log_path {
+        Some(lp) => open_stderr_stdio(lp),
+        None => Stdio::piped(),
+    };
+
+    // Stage 1: demux raw HEVC Annex B from upstream MKV.
+    let mut demux = Command::new(ffmpeg);
+    demux.args(["-hide_banner", "-loglevel", "warning", "-nostdin"]);
+    if is_http_url(cfg.url) {
+        if let Some(hdr_str) = format_ffmpeg_headers(cfg.headers) {
+            demux.args(["-headers", &hdr_str]);
+        }
+        demux.args([
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "3",
+            "-rw_timeout",
+            "15000000",
+        ]);
+    }
+    if cfg.seek_seconds > 0.05 {
+        demux.args(["-ss", &format!("{:.3}", cfg.seek_seconds)]);
+    }
+    demux.args([
+        "-i",
+        cfg.url,
+        "-map",
+        &format!("0:{}", cfg.video.stream_index),
+        "-c:v",
+        "copy",
+        "-bsf:v",
+        "hevc_mp4toannexb",
+        "-f",
+        "hevc",
+        "pipe:1",
+    ]);
+
+    demux.stdin(Stdio::null())
+        .stdout(unsafe { Stdio::from_raw_fd(demux_out.into_raw_fd()) })
+        .stderr(stderr_for())
+        .kill_on_drop(true);
+
+    // Stage 2: convert DV P7 RPU to P8.1 on the fly (mode 2, discarding EL).
+    let mut dovi = Command::new(dovi_tool);
+    dovi.args(["-m", "2", "convert", "--discard", "-", "-o", "-"]);
+    dovi.stdin(unsafe { Stdio::from_raw_fd(dovi_in.into_raw_fd()) })
+        .stdout(unsafe { Stdio::from_raw_fd(dovi_out.into_raw_fd()) })
+        .stderr(stderr_for())
+        .kill_on_drop(true);
+
+    // Stage 3: mux converted P8.1 HEVC (dvh1) + audio stream into fMP4 HLS.
+    let mut mux = Command::new(ffmpeg);
+    mux.args(["-hide_banner", "-loglevel", "warning", "-nostdin", "-fflags", "+genpts"]);
+    if let Some(fps) = &cfg.video.frame_rate {
+        mux.args(["-r", fps]);
+    }
+    mux.args(["-f", "hevc", "-i", "pipe:0"]);
+
+    if cfg.audio.is_some() {
+        if is_http_url(cfg.url) {
+            if let Some(hdr_str) = format_ffmpeg_headers(cfg.headers) {
+                mux.args(["-headers", &hdr_str]);
+            }
+            mux.args([
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "3",
+                "-rw_timeout",
+                "15000000",
+            ]);
+        }
+        if cfg.seek_seconds > 0.05 {
+            mux.args(["-ss", &format!("{:.3}", cfg.seek_seconds)]);
+        }
+        mux.args(["-i", cfg.url]);
+    }
+
+    mux.args(["-map", "0:v:0"]);
+    if let Some(audio) = cfg.audio {
+        mux.args(["-map", &format!("1:{}", audio.stream_index)]);
+    }
+    mux.args([
+        "-sn",
+        "-dn",
+        "-c:v",
+        "copy",
+        "-tag:v",
+        "dvh1",
+        "-strict",
+        "unofficial",
+    ]);
+    apply_audio_args(&mut mux, cfg.audio, cfg.audio_fallback, cfg.night_mode);
+    mux.args(output_args);
+    mux.stdin(unsafe { Stdio::from_raw_fd(mux_in.into_raw_fd()) })
+        .stdout(Stdio::null())
+        .stderr(stderr_for())
+        .kill_on_drop(true);
+
+    let mut demux_child = demux.spawn().map_err(|err| {
+        ApiError::internal("ffmpeg_spawn_failed", format!("Failed to spawn demux ffmpeg: {err}"))
+    })?;
+    let mut dovi_child = dovi.spawn().map_err(|err| {
+        ApiError::internal("dovi_tool_spawn_failed", format!("Failed to spawn dovi_tool: {err}"))
+    })?;
+    let mut mux_child = mux.spawn().map_err(|err| {
+        ApiError::internal("ffmpeg_spawn_failed", format!("Failed to spawn mux ffmpeg: {err}"))
+    })?;
+    if log_path.is_none() {
+        spawn_stderr_collector(&mut demux_child, stderr_lines.clone());
+        spawn_stderr_collector(&mut dovi_child, stderr_lines.clone());
+        spawn_stderr_collector(&mut mux_child, stderr_lines.clone());
+    }
+
+    Ok(RemuxProcess {
+        children: vec![demux_child, dovi_child, mux_child],
+        log_path,
+        stderr_lines,
+        command_summary: "ffmpeg(hevc demux) | dovi_tool -m 2 convert --discard | ffmpeg(dvh1 fMP4 HLS)".to_string(),
+    })
+}
+
+const AUDIO_SYNC_RESAMPLE_FILTER: &str = "aresample=async=1:first_pts=0";
+const NIGHT_MODE_DRC_FILTER: &str =
+    "aresample=async=1:first_pts=0,acompressor=threshold=-21dB:ratio=3:attack=15:release=250:makeup=2,loudnorm=I=-16:TP=-1.5:LRA=11";
+
+fn build_audio_args_vec(
+    audio: Option<&AudioStreamInfo>,
+    fallback: &AudioFallbackMode,
+    night_mode: bool,
+) -> Vec<String> {
+    let Some(track) = audio else {
+        return vec!["-an".to_string()];
+    };
+
+    let mut out = Vec::new();
+    // Night Mode / Dialogue Boost applies gentle DRC + async PTS lock on audio ONLY.
+    // Video stays `-c:v copy` (HDR10 / Dolby Vision completely untouched).
+    if night_mode {
+        out.push("-af".to_string());
+        out.push(NIGHT_MODE_DRC_FILTER.to_string());
+        match fallback {
+            AudioFallbackMode::Eac3 => {
+                out.extend(["-c:a", "eac3", "-b:a", "640k"].map(String::from));
+                if track.channels > 6 {
+                    out.extend(["-ac", "6"].map(String::from));
+                }
+            }
+            AudioFallbackMode::Alac => {
+                out.extend(["-c:a", "alac"].map(String::from));
+            }
+        }
+        return out;
+    }
+
+    match track.action {
+        AudioAction::Copy => {
+            // Preserves E-AC-3 (DD+) and E-AC-3 JOC Dolby Atmos bitstreams verbatim.
+            // NEVER apply `-af` on the `-c:a copy` passthrough path.
+            out.extend(["-c:a", "copy"].map(String::from));
+        }
+        AudioAction::TranscodeEac3 => {
+            out.extend(["-af", AUDIO_SYNC_RESAMPLE_FILTER].map(String::from));
+            match fallback {
+                AudioFallbackMode::Eac3 => {
+                    out.extend(["-c:a", "eac3", "-b:a", "768k"].map(String::from));
+                    // FFmpeg's E-AC-3 encoder supports up to 5.1 (6 channels).
+                    if track.channels > 6 {
+                        out.extend(["-ac", "6"].map(String::from));
+                    }
+                }
+                AudioFallbackMode::Alac => {
+                    // Lossless ALAC preserves multichannel PCM cleanly inside fMP4 HLS on Apple platforms.
+                    out.extend(["-c:a", "alac"].map(String::from));
+                }
+            }
+        }
+        AudioAction::TranscodeAac => {
+            out.extend(["-af", AUDIO_SYNC_RESAMPLE_FILTER, "-c:a", "aac", "-b:a", "384k"].map(String::from));
+            if track.channels > 6 {
+                out.extend(["-ac", "6"].map(String::from));
+            }
+        }
+    }
+    out
+}
+
+fn apply_audio_args(
+    cmd: &mut Command,
+    audio: Option<&AudioStreamInfo>,
+    fallback: &AudioFallbackMode,
+    night_mode: bool,
+) {
+    cmd.args(build_audio_args_vec(audio, fallback, night_mode));
+}
+
+pub async fn extract_subtitle_vtt(
+    tools: &ToolPaths,
+    url: &str,
+    headers: &HashMap<String, String>,
+    stream_index: usize,
+    output_path: &Path,
+) -> Result<(), ApiError> {
+    let ffmpeg = tools.require_ffmpeg()?;
+    let tmp_path = output_path.with_extension("vtt.tmp");
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
+    if is_http_url(url) {
+        if let Some(hdr_str) = format_ffmpeg_headers(headers) {
+            cmd.args(["-headers", &hdr_str]);
+        }
+        let is_p2p = crate::debrid::is_torrserver_stream_url(url);
+        let rw_timeout = if is_p2p { "45000000" } else { "15000000" };
+        cmd.args([
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "3",
+            "-rw_timeout",
+            rw_timeout,
+        ]);
+    }
+    cmd.args([
+        "-i",
+        url,
+        "-map",
+        &format!("0:{stream_index}"),
+        "-c:s",
+        "webvtt",
+        tmp_path.to_str().unwrap_or("sub.vtt.tmp"),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let output = cmd.output().await.map_err(|err| {
+        ApiError::internal("subtitle_extract_failed", format!("Failed to spawn ffmpeg for subtitles: {err}"))
+    })?;
+
+    if !output.status.success() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(ApiError::unprocessable(
+            "subtitle_extract_failed",
+            format!("Could not extract subtitle track {stream_index}: {stderr}"),
+        ));
+    }
+
+    tokio::fs::rename(&tmp_path, output_path).await.map_err(|err| {
+        ApiError::internal("subtitle_io_failed", format!("Could not finalize WebVTT file: {err}"))
+    })?;
+
+    Ok(())
+}
+
+fn format_command_summary(bin: &Path, cmd: &Command) -> String {
+    let std_cmd = cmd.as_std();
+    let mut redact_next = false;
+    let args: Vec<String> = std_cmd
+        .get_args()
+        .map(|a| {
+            let s = a.to_string_lossy().to_string();
+            if redact_next {
+                redact_next = false;
+                return redact_ffmpeg_headers(&s);
+            }
+            if s == "-headers" {
+                redact_next = true;
+            }
+            s
+        })
+        .collect();
+    format!("{} {}", bin.display(), args.join(" "))
+}
+
+pub fn redact_ffmpeg_headers(raw: &str) -> String {
+    raw.split("\r\n")
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            if let Some((k, _)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                if kl.contains("cookie") || kl.contains("auth") || kl.contains("token") || kl.contains("key") {
+                    format!("{}: [REDACTED]", k.trim())
+                } else {
+                    line.to_string()
+                }
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\\r\\n")
+}
+
+#[cfg(unix)]
+fn make_pipe() -> Result<(std::os::unix::io::OwnedFd, std::os::unix::io::OwnedFd), ApiError> {
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+    }
+    let mut fds = [0i32; 2];
+    let rc = unsafe { pipe(fds.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(ApiError::internal(
+            "pipe_failed",
+            format!("OS pipe() failed: {}", std::io::Error::last_os_error()),
+        ));
+    }
+    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((write_end, read_end))
+}

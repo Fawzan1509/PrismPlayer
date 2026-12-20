@@ -1,0 +1,45 @@
+[package]
+name = "mkv-remux-proxy"
+version = "0.2.0"
+edition = "2021"
+description = "Lightweight local MKV-to-fMP4-HLS remux proxy and streaming backend for Apple-native 4K HDR, Dolby Vision, and E-AC-3 Atmos playback"
+
+[dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+axum = "0.8"
+base64 = "0.22"
+cbc = "0.1"
+ctr = "0.9"
+futures-util = "0.3"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+    "stream",
+] }
+rquickjs = "0.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
+tokio = { version = "1.40", features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower-http = { version = "0.6", features = ["cors"] }
+url = "2.5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

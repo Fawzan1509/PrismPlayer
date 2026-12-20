@@ -1,0 +1,14 @@
+.ref/
+.freebuff/
+vendor/bin/
+dist/
+macos/.build/
+proxy/target/
+.DS_Store
+*.log
+*.local
+.env
+.env.*
+state.json
+*.json.corrupt
+probe_cache.json
