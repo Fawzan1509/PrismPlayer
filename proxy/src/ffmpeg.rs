@@ -413,6 +413,8 @@ pub fn build_multi_audio_var_stream_map(track_count: usize) -> String {
 }
 
 /// Shared fMP4 HLS muxer flags (kept for synthetic MKV A/V sync tests and offline workflows).
+/// Never uses `temp_file`: segments are written directly, and live playback uses the
+/// RAM-only HTTP `PUT` path in `build_hls_put_output_args`.
 #[allow(dead_code)]
 pub(crate) fn build_hls_output_args(playlist_path: &Path, segment_pattern: &Path) -> Vec<String> {
     vec![
@@ -431,7 +433,7 @@ pub(crate) fn build_hls_output_args(playlist_path: &Path, segment_pattern: &Path
         "-hls_list_size".to_string(),
         "0".to_string(),
         "-hls_flags".to_string(),
-        "independent_segments+temp_file".to_string(),
+        "independent_segments".to_string(),
         "-hls_fmp4_init_filename".to_string(),
         "init.mp4".to_string(),
         "-hls_segment_filename".to_string(),

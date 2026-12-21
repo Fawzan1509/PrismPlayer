@@ -87,7 +87,7 @@ struct StreamFormatterRow: View {
 
             Spacer(minLength: 8)
 
-            if stream.url != nil {
+            if stream.url != nil || stream.infoHash != nil {
                 Button(action: onDownload) {
                     Image(systemName: "arrow.down.to.line")
                         .font(.system(size: 12, weight: .semibold))

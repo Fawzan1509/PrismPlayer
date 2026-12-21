@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Semaphore};
 
 use crate::error::ApiError;
 use crate::ffmpeg::{format_ffmpeg_headers, ToolPaths};
@@ -15,12 +15,22 @@ use crate::http_client::{build_header_map, HttpClient};
 use crate::store::{make_id, now_unix, AppStore, DownloadRecord};
 use crate::stremio::fetch_addon_subtitles;
 
+/// Small concurrency cap so season/series batches do not spike RAM,
+/// network use, or hit Debrid/addon rate limits.
+pub const MAX_CONCURRENT_DOWNLOAD_WORKERS: usize = 1;
+
 #[derive(Debug, Clone, Default)]
 pub struct DownloadMediaHint {
     pub imdb_id: Option<String>,
+    /// "movie" | "episode" | "series"
     pub media_type: Option<String>,
     pub season: Option<u32>,
     pub episode: Option<u32>,
+    pub series_id: Option<String>,
+    pub series_title: Option<String>,
+    pub poster: Option<String>,
+    pub year: Option<u32>,
+    pub group_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -29,6 +39,7 @@ pub struct DownloadManager {
     http: HttpClient,
     tools: ToolPaths,
     cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    worker_slots: Arc<Semaphore>,
 }
 
 impl DownloadManager {
@@ -38,6 +49,7 @@ impl DownloadManager {
             http,
             tools,
             cancels: Arc::new(Mutex::new(HashMap::new())),
+            worker_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOAD_WORKERS)),
         }
     }
 
@@ -45,6 +57,8 @@ impl DownloadManager {
         self.store.read(|s| s.downloads.clone()).await
     }
 
+    /// Returns `(record, created)`. Duplicate movie/episode jobs return the existing
+    /// record with `created = false` and never spawn another worker.
     pub async fn enqueue(
         &self,
         title: String,
@@ -52,7 +66,23 @@ impl DownloadManager {
         headers: HashMap<String, String>,
         mode: String, // "direct" | "hls" | "remux_m4v"
         media_hint: DownloadMediaHint,
-    ) -> Result<DownloadRecord, ApiError> {
+    ) -> Result<(DownloadRecord, bool), ApiError> {
+        if let Some(existing) = self
+            .store
+            .read(|s| {
+                find_duplicate_download(
+                    &s.downloads,
+                    media_hint.imdb_id.as_deref(),
+                    media_hint.season,
+                    media_hint.episode,
+                )
+                .cloned()
+            })
+            .await
+        {
+            return Ok((existing, false));
+        }
+
         let dl_dir = self
             .store
             .read(|s| s.settings.download_dir.clone())
@@ -62,16 +92,21 @@ impl DownloadManager {
         })?;
 
         let id = make_id("dl");
-        let safe_name = sanitize_filename(&title);
         let ext = match mode.as_str() {
             "remux_m4v" => "m4v",
             "hls" => "mp4",
             _ => guess_extension(&url),
         };
-        let output_path = PathBuf::from(&dl_dir)
-            .join(format!("{safe_name}-{id}.{ext}"))
-            .display()
-            .to_string();
+        let output_path = build_download_output_path(&dl_dir, &title, ext, &media_hint, &id);
+        if let Some(parent) = output_path.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                ApiError::internal(
+                    "download_dir_failed",
+                    format!("Could not create download folder: {e}"),
+                )
+            })?;
+        }
+        let output_path = output_path.display().to_string();
 
         let record = DownloadRecord {
             id: id.clone(),
@@ -90,6 +125,11 @@ impl DownloadManager {
             media_type: media_hint.media_type.clone(),
             season: media_hint.season,
             episode: media_hint.episode,
+            series_id: media_hint.series_id.clone(),
+            series_title: media_hint.series_title.clone(),
+            poster: media_hint.poster.clone(),
+            year: media_hint.year,
+            group_id: media_hint.group_id.clone(),
             created_at: now_unix(),
         };
 
@@ -102,7 +142,7 @@ impl DownloadManager {
             .await?;
 
         self.spawn_worker(record.clone(), media_hint).await;
-        Ok(record)
+        Ok((record, true))
     }
 
     pub async fn resume(&self, id: &str) -> Result<DownloadRecord, ApiError> {
@@ -114,7 +154,18 @@ impl DownloadManager {
         if rec.status == "completed" {
             return Ok(rec);
         }
-        self.spawn_worker(rec.clone(), DownloadMediaHint::default()).await;
+        let hint = DownloadMediaHint {
+            imdb_id: rec.imdb_id.clone(),
+            media_type: rec.media_type.clone(),
+            season: rec.season,
+            episode: rec.episode,
+            series_id: rec.series_id.clone(),
+            series_title: rec.series_title.clone(),
+            poster: rec.poster.clone(),
+            year: rec.year,
+            group_id: rec.group_id.clone(),
+        };
+        self.spawn_worker(rec.clone(), hint).await;
         Ok(rec)
     }
 
@@ -163,8 +214,30 @@ impl DownloadManager {
         Ok(())
     }
 
+    /// Cancels active/queued workers and marks them paused for the next launch.
+    pub async fn shutdown(&self) {
+        let txs: Vec<watch::Sender<bool>> = {
+            let mut map = self.cancels.lock().await;
+            map.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in txs {
+            let _ = tx.send(true);
+        }
+        let _ = self
+            .store
+            .update(|s| {
+                for d in s.downloads.iter_mut() {
+                    if d.status == "downloading" || d.status == "queued" {
+                        d.status = "paused".to_string();
+                    }
+                }
+                Ok(())
+            })
+            .await;
+    }
+
     async fn spawn_worker(&self, rec: DownloadRecord, media_hint: DownloadMediaHint) {
-        let (tx, rx) = watch::channel(false);
+        let (tx, mut rx) = watch::channel(false);
         {
             let mut map = self.cancels.lock().await;
             if let Some(old_tx) = map.insert(rec.id.clone(), tx) {
@@ -174,9 +247,27 @@ impl DownloadManager {
 
         let manager = self.clone();
         tokio::spawn(async move {
-            let result = match rec.mode.as_str() {
-                "hls" | "remux_m4v" => manager.run_ffmpeg_download(&rec, rx).await,
-                _ => manager.run_direct_download(&rec, rx).await,
+            // Wait for a download slot (sequential cap) unless paused/deleted while queued.
+            let permit = tokio::select! {
+                biased;
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
+                        None
+                    } else {
+                        manager.worker_slots.clone().acquire_owned().await.ok()
+                    }
+                }
+                permit = manager.worker_slots.clone().acquire_owned() => permit.ok(),
+            };
+
+            let result = if permit.is_none() {
+                Ok(false)
+            } else {
+                let _permit = permit;
+                match rec.mode.as_str() {
+                    "hls" | "remux_m4v" => manager.run_ffmpeg_download(&rec, rx.clone()).await,
+                    _ => manager.run_direct_download(&rec, rx.clone()).await,
+                }
             };
 
             let mut bundled_subs: Vec<String> = Vec::new();
@@ -227,14 +318,18 @@ impl DownloadManager {
         let Some(imdb_id) = hint.imdb_id.as_deref().filter(|s| !s.trim().is_empty()) else {
             return Vec::new();
         };
-        let media_type = hint.media_type.as_deref().unwrap_or("movie");
-        let stremio_id = if media_type == "series" {
-            match (hint.season, hint.episode) {
-                (Some(s), Some(e)) => format!("{imdb_id}:{s}:{e}"),
-                _ => imdb_id.to_string(),
-            }
+        let has_episode = hint.season.is_some() && hint.episode.is_some();
+        let media_type = if has_episode {
+            "series"
         } else {
-            imdb_id.to_string()
+            match hint.media_type.as_deref() {
+                Some("episode") | Some("series") => "series",
+                _ => "movie",
+            }
+        };
+        let stremio_id = match (hint.season, hint.episode) {
+            (Some(s), Some(e)) => format!("{imdb_id}:{s}:{e}"),
+            _ => imdb_id.to_string(),
         };
 
         let (addons, settings) = self
@@ -431,7 +526,9 @@ impl DownloadManager {
         if rec.mode == "remux_m4v" {
             cmd.args(["-c:v", "copy", "-tag:v", "hvc1", "-c:a", "copy", "-movflags", "+faststart"]);
         } else {
-            cmd.args(["-c", "copy", "-bsf:a", "aac_adtstoasc"]);
+            // Let ffmpeg insert container-required bitstream filters automatically.
+            // Forcing aac_adtstoasc breaks HLS streams with non-AAC audio.
+            cmd.args(["-c", "copy"]);
         }
         cmd.arg(&rec.output_path)
             .stdin(Stdio::null())
@@ -490,22 +587,99 @@ impl DownloadManager {
     }
 }
 
-fn sanitize_filename(raw: &str) -> String {
+/// Returns an existing queued/downloading/paused/completed job for the same
+/// IMDb/TMDB id + season + episode. Failed and cancelled jobs do not block a retry.
+pub fn find_duplicate_download<'a>(
+    downloads: &'a [DownloadRecord],
+    imdb_id: Option<&str>,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Option<&'a DownloadRecord> {
+    let target = imdb_id.map(str::trim).filter(|s| !s.is_empty())?;
+    downloads.iter().find(|d| {
+        matches!(
+            d.status.as_str(),
+            "queued" | "downloading" | "paused" | "completed"
+        ) && d.imdb_id.as_deref().map(str::trim) == Some(target)
+            && d.season == season
+            && d.episode == episode
+    })
+}
+
+#[cfg(test)]
+pub fn is_duplicate_download(
+    downloads: &[DownloadRecord],
+    imdb_id: Option<&str>,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> bool {
+    find_duplicate_download(downloads, imdb_id, season, episode).is_some()
+}
+
+/// Sanitizes a single macOS path component: replaces `/ : \\ * ? " < > |` and control
+/// characters with `_`, collapses whitespace, and strips leading/trailing dots/spaces.
+pub fn sanitize_path_component(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') {
-                c
-            } else {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+            {
                 '_'
+            } else {
+                c
             }
         })
         .collect();
-    let trimmed = cleaned.trim().replace(' ', "_");
-    if trimmed.is_empty() {
-        "video".to_string()
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let without_traversal = collapsed.replace("..", "_");
+    let trimmed = without_traversal.trim_matches(|c: char| c == '.' || c == ' ');
+    let limited: String = trimmed.chars().take(80).collect();
+    let final_trim = limited.trim_matches(|c: char| c == '.' || c == ' ');
+    if final_trim.is_empty() {
+        "Untitled".to_string()
     } else {
-        trimmed.chars().take(60).collect()
+        final_trim.to_string()
+    }
+}
+
+/// Builds the on-disk target path:
+/// - Episodes: `<Downloads>/<Series Title>/Season XX/<Series Title> - SXXEXX.<ext>`
+/// - Movies:   `<Downloads>/<Title> (<year>).<ext>` (falls back to `-<id>` on collision)
+pub fn build_download_output_path(
+    dl_dir: &str,
+    title: &str,
+    ext: &str,
+    hint: &DownloadMediaHint,
+    id: &str,
+) -> PathBuf {
+    let base = PathBuf::from(dl_dir);
+    if let (Some(season), Some(episode)) = (hint.season, hint.episode) {
+        let raw_series = hint
+            .series_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(title);
+        let series = sanitize_path_component(raw_series);
+        let season_folder = format!("Season {season:02}");
+        let file_name = format!("{series} - S{season:02}E{episode:02}.{ext}");
+        return base.join(&series).join(&season_folder).join(file_name);
+    }
+    let mut stem = sanitize_path_component(title);
+    if let Some(year) = hint.year {
+        let year_tag = format!("({year})");
+        if !stem.contains(&year_tag) {
+            stem = format!("{stem} {year_tag}");
+        }
+    }
+    let candidate = base.join(format!("{stem}.{ext}"));
+    if candidate.exists() {
+        base.join(format!("{stem}-{id}.{ext}"))
+    } else {
+        candidate
     }
 }
 

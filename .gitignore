@@ -1,14 +1,37 @@
+# Local tool state
 .ref/
 .freebuff/
 vendor/bin/
-dist/
-macos/.build/
-proxy/target/
-.DS_Store
-*.log
 *.local
-.env
-.env.*
-state.json
+
+# Build and compiler caches
+proxy/target/
+macos/.build/
+macos/.swiftpm/xcode/xcuserdata/
+xcuserdata/
+DerivedData/
+*.dSYM/
+
+# Packaged output
+dist/
+
+# OS and editor junk
+.DS_Store
+._*
+Thumbs.db
+*.swp
+*.bak
+*~
+
+# Runtime and test artifacts
+*.log
+*.m4s
+*.m3u8
+*.tmp
+*.corrupt
 *.json.corrupt
+
+# Secrets and local state
+.env*
+state.json
 probe_cache.json

@@ -137,6 +137,9 @@ final class PlayerViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var itemCancellables = Set<AnyCancellable>()
     private var subtitleCues: [SubtitleCue] = []
+    private var subtitleManuallySelected = false
+    private var autoSubtitleApplied = false
+    private var addonSubtitleSearchPending = false
     private var seekOffsetSeconds: Double = 0
     private var autoSkippedIDs = Set<String>()
     private var lastProgressSaveAt: Double = -999
@@ -314,7 +317,11 @@ final class PlayerViewModel: ObservableObject {
         subtitleCues = []
         activeSubtitleText = nil
         externalSubtitleName = nil
+        selectedAudioIndex = nil
         selectedSubtitleID = "off"
+        subtitleManuallySelected = false
+        autoSubtitleApplied = false
+        addonSubtitleSearchPending = false
         subtitleOffsetMs = 0
         audioOffsetMs = currentOutputPreset.audioOffsetMs
         clearAutoResumeState()
@@ -384,7 +391,8 @@ final class PlayerViewModel: ObservableObject {
                     seekSeconds: context.initialSeekSeconds,
                     dvP7Convert: dvP7Convert,
                     audioFallback: settings.audioFallback,
-                    nightMode: nightMode
+                    nightMode: nightMode,
+                    preferredAudioLang: settings.preferredAudioLang
                 )
                 applySession(newSession, autoPlay: true)
                 statusMessage = nil
@@ -401,6 +409,7 @@ final class PlayerViewModel: ObservableObject {
 
     private func loadMetadataExtras(for ctx: PlaybackContext) {
         if let imdbId = ctx.imdbId, !imdbId.isEmpty {
+            addonSubtitleSearchPending = true
             Task { [weak self] in
                 guard let self else { return }
                 let remote = await self.proxy.fetchSkipSegments(
@@ -424,6 +433,8 @@ final class PlayerViewModel: ObservableObject {
                     season: ctx.season,
                     episode: ctx.episode
                 )) ?? []
+                self.addonSubtitleSearchPending = false
+                self.applyDefaultSubtitleIfNeeded()
                 // Note when MKV only ships bitmap PGS/VobSub subtitles and suggest external addon subs.
                 if let subs = self.session?.probe.subtitleStreams,
                    !subs.isEmpty,
@@ -432,8 +443,12 @@ final class PlayerViewModel: ObservableObject {
                     self.showHudToast("PGS/VobSub only — external subtitles loaded in menu")
                 }
             }
-        } else if !chapters.isEmpty {
-            skipSegments = Self.chaptersToSkipSegments(chapters)
+        } else {
+            addonSubtitleSearchPending = false
+            applyDefaultSubtitleIfNeeded()
+            if !chapters.isEmpty {
+                skipSegments = Self.chaptersToSkipSegments(chapters)
+            }
         }
     }
 
@@ -935,12 +950,26 @@ final class PlayerViewModel: ObservableObject {
     // MARK: - Subtitles
 
     func selectSubtitleOff() {
+        subtitleManuallySelected = true
+        autoSubtitleApplied = true
         selectedSubtitleID = "off"
         subtitleCues = []
         activeSubtitleText = nil
     }
 
     func selectEmbeddedSubtitle(_ stream: SubtitleStreamInfo) {
+        subtitleManuallySelected = true
+        autoSubtitleApplied = true
+        applyEmbeddedSubtitle(stream, manual: true)
+    }
+
+    func selectAddonSubtitle(_ sub: AddonSubtitle) {
+        subtitleManuallySelected = true
+        autoSubtitleApplied = true
+        applyAddonSubtitle(sub, manual: true)
+    }
+
+    private func applyEmbeddedSubtitle(_ stream: SubtitleStreamInfo, manual: Bool) {
         guard let currentSession = session else { return }
         guard stream.isTextBased else {
             errorMessage = "Image-based subtitles (\(stream.codec.uppercased())) cannot be converted to WebVTT."
@@ -956,10 +985,18 @@ final class PlayerViewModel: ObservableObject {
                     sessionId: currentSession.sessionId,
                     streamIndex: stream.streamIndex
                 )
+                guard manual || !self.subtitleManuallySelected else {
+                    self.isLoadingSubtitle = false
+                    return
+                }
                 subtitleCues = SubtitleParser.parse(vtt)
                 updateActiveSubtitle(at: currentTime)
                 isLoadingSubtitle = false
             } catch {
+                guard manual || !self.subtitleManuallySelected else {
+                    self.isLoadingSubtitle = false
+                    return
+                }
                 isLoadingSubtitle = false
                 selectedSubtitleID = "off"
                 errorMessage = error.localizedDescription
@@ -967,7 +1004,7 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
-    func selectAddonSubtitle(_ sub: AddonSubtitle) {
+    private func applyAddonSubtitle(_ sub: AddonSubtitle, manual: Bool) {
         selectedSubtitleID = "addon:\(sub.id)"
         isLoadingSubtitle = true
         activeSubtitleText = nil
@@ -975,10 +1012,18 @@ final class PlayerViewModel: ObservableObject {
         Task {
             do {
                 let raw = try await proxy.fetchExternalSubtitle(url: sub.url)
+                guard manual || !self.subtitleManuallySelected else {
+                    self.isLoadingSubtitle = false
+                    return
+                }
                 subtitleCues = SubtitleParser.parse(raw)
                 updateActiveSubtitle(at: currentTime)
                 isLoadingSubtitle = false
             } catch {
+                guard manual || !self.subtitleManuallySelected else {
+                    self.isLoadingSubtitle = false
+                    return
+                }
                 isLoadingSubtitle = false
                 selectedSubtitleID = "off"
                 errorMessage = error.localizedDescription
@@ -1002,9 +1047,117 @@ final class PlayerViewModel: ObservableObject {
             subtitleCues = SubtitleParser.parse(content)
             externalSubtitleName = fileURL.lastPathComponent
             selectedSubtitleID = "external"
+            subtitleManuallySelected = true
+            autoSubtitleApplied = true
             updateActiveSubtitle(at: currentTime)
         } catch {
             errorMessage = "Could not read subtitle file: \(error.localizedDescription)"
+        }
+    }
+
+    /// Applies Smart Auto-Play subtitle defaults once per playback unless the user picked a track manually.
+    private func applyDefaultSubtitleIfNeeded() {
+        guard !subtitleManuallySelected, !autoSubtitleApplied else { return }
+        guard selectedSubtitleID == "off" else { return }
+
+        let mode = settings.defaultSubtitleMode
+        let pref = settings.preferredAudioLang
+        let prefTrimmed = pref.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasPref = !prefTrimmed.isEmpty && prefTrimmed != "any"
+        let selectedAudio = session?.probe.audioStreams.first { $0.streamIndex == selectedAudioIndex }
+        let audioLang = selectedAudio?.language?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasAudioLang = !(audioLang ?? "").isEmpty
+        let audioMatchesPref = hasPref && Self.languageMatches(audioLang, preferred: pref)
+        let needsOriginalSubs = settings.originalAudioPreferredSubs && hasPref && hasAudioLang && !audioMatchesPref
+
+        let embedded = (session?.probe.subtitleStreams ?? []).filter { $0.isTextBased }
+        let addons = addonSubtitles
+
+        if mode == "off" && !needsOriginalSubs {
+            autoSubtitleApplied = true
+            return
+        }
+
+        // Forced-only: select a forced embedded track when one exists.
+        if mode == "forced" {
+            let forced = embedded.filter { $0.isForced }
+            if let pick = forced.first(where: { Self.languageMatches($0.language, preferred: pref) }) ?? forced.first {
+                autoSubtitleApplied = true
+                applyEmbeddedSubtitle(pick, manual: false)
+                return
+            }
+            if !needsOriginalSubs {
+                autoSubtitleApplied = true
+                return
+            }
+        }
+
+        // Full subtitles or the original-audio rule: prefer the preferred-language subtitle.
+        if mode == "full" || needsOriginalSubs {
+            if let pick = embedded.first(where: { Self.languageMatches($0.language, preferred: pref) }) {
+                autoSubtitleApplied = true
+                applyEmbeddedSubtitle(pick, manual: false)
+                return
+            }
+            if addonSubtitleSearchPending { return }
+            if let pick = addons.first(where: { Self.languageMatches($0.lang, preferred: pref) }) {
+                autoSubtitleApplied = true
+                applyAddonSubtitle(pick, manual: false)
+                return
+            }
+            if let pick = embedded.first(where: { $0.isDefault }) ?? embedded.first {
+                autoSubtitleApplied = true
+                applyEmbeddedSubtitle(pick, manual: false)
+                return
+            }
+            if let pick = addons.first {
+                autoSubtitleApplied = true
+                applyAddonSubtitle(pick, manual: false)
+                return
+            }
+            return
+        }
+        autoSubtitleApplied = true
+    }
+
+    private static func languageMatches(_ tag: String?, preferred: String) -> Bool {
+        guard let tag else { return false }
+        let pref = preferred.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lang = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !pref.isEmpty, pref != "any", !lang.isEmpty else { return false }
+        return lang == pref || languageFamily(lang) == languageFamily(pref)
+    }
+
+    private static func languageFamily(_ tag: String) -> String {
+        switch tag {
+        case "en", "eng", "english": return "en"
+        case "ja", "jpn", "jp", "japanese": return "ja"
+        case "es", "spa", "spanish": return "es"
+        case "fr", "fre", "fra", "french": return "fr"
+        case "de", "ger", "deu", "german": return "de"
+        case "hi", "hin", "hindi": return "hi"
+        case "ar", "ara", "arabic": return "ar"
+        case "pt", "por", "portuguese": return "pt"
+        case "it", "ita", "italian": return "it"
+        case "ko", "kor", "korean": return "ko"
+        case "zh", "chi", "zho", "chinese": return "zh"
+        case "ru", "rus", "russian": return "ru"
+        case "tr", "tur", "turkish": return "tr"
+        case "pl", "pol", "polish": return "pl"
+        case "nl", "dut", "nld", "dutch": return "nl"
+        case "sv", "swe", "swedish": return "sv"
+        case "no", "nor", "nb", "nob", "norwegian": return "no"
+        case "da", "dan", "danish": return "da"
+        case "fi", "fin", "finnish": return "fi"
+        case "cs", "cze", "ces", "czech": return "cs"
+        case "el", "gre", "ell", "greek": return "el"
+        case "he", "heb", "hebrew": return "he"
+        case "th", "tha", "thai": return "th"
+        case "vi", "vie", "vietnamese": return "vi"
+        case "uk", "ukr", "ukrainian": return "uk"
+        case "ro", "rum", "ron", "romanian": return "ro"
+        case "hu", "hun", "hungarian": return "hu"
+        default: return tag
         }
     }
 

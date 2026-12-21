@@ -143,6 +143,52 @@ fn test_parse_tags_handles_missing_and_malformed_data() {
 }
 
 // --- 2. Trakt & AniList Scrobble Threshold & Offline Queue ---
+#[test]
+fn test_pick_audio_index_prefers_language_and_keeps_manual_override() {
+    use crate::probe::ProbeReport;
+    let audio = |idx: usize, lang: &str, is_default: bool, is_atmos: bool| AudioStreamInfo {
+        stream_index: idx,
+        audio_order: idx,
+        codec: "eac3".to_string(),
+        profile: None,
+        channels: 6,
+        channel_layout: None,
+        sample_rate: Some(48000),
+        bit_rate: None,
+        language: Some(lang.to_string()),
+        title: None,
+        is_default,
+        is_atmos,
+        action: AudioAction::Copy,
+        display_name: "Audio".to_string(),
+    };
+    let probe = ProbeReport {
+        url: "http://example.test/movie.mkv".to_string(),
+        format_name: Some("matroska".to_string()),
+        duration_seconds: None,
+        size_bytes: None,
+        bit_rate: None,
+        video: None,
+        audio_streams: vec![
+            audio(1, "eng", true, true),
+            audio(2, "jpn", false, true),
+            audio(3, "eng", false, false),
+        ],
+        subtitle_streams: vec![],
+        chapters: vec![],
+        warnings: vec![],
+    };
+    // Preferred language wins over the English default.
+    assert_eq!(crate::session::pick_audio_index(&probe, None, "jpn"), Some(2));
+    assert_eq!(crate::session::pick_audio_index(&probe, None, "ja"), Some(2));
+    // Within the preferred language, default + Atmos E-AC-3 is preferred.
+    assert_eq!(crate::session::pick_audio_index(&probe, None, "eng"), Some(1));
+    assert_eq!(crate::session::pick_audio_index(&probe, None, "any"), Some(1));
+    // Manual override always wins over the preferred language.
+    assert_eq!(crate::session::pick_audio_index(&probe, Some(3), "jpn"), Some(3));
+    // Unavailable preferred language falls back to the normal ranking.
+    assert_eq!(crate::session::pick_audio_index(&probe, None, "fra"), Some(1));
+}
 
 #[test]
 fn test_scrobble_threshold_and_payloads() {
@@ -533,6 +579,11 @@ async fn test_offline_subtitle_bundling_fails_gracefully_keeping_video() {
         media_type: None,
         season: None,
         episode: None,
+        series_id: None,
+        series_title: None,
+        poster: None,
+        year: None,
+        group_id: None,
         created_at: 1000,
     };
 
@@ -544,6 +595,7 @@ async fn test_offline_subtitle_bundling_fails_gracefully_keeping_video() {
                 media_type: Some("movie".to_string()),
                 season: None,
                 episode: None,
+                ..Default::default()
             },
         )
         .await;
@@ -1462,7 +1514,7 @@ fn test_hls_output_args_skip_sidx_and_target_duration() {
     assert_eq!(pair("-hls_time"), Some("6"));
     let flags = pair("-hls_flags").expect("-hls_flags must be present");
     assert!(flags.contains("independent_segments"), "missing independent_segments in {flags}");
-    assert!(flags.contains("temp_file"), "missing temp_file in {flags}");
+    assert!(!flags.contains("temp_file"), "temp_file must never be set: {flags}");
     assert!(!flags.contains("split_by_time"), "must never use split_by_time with -c:v copy: {flags}");
     assert!(!flags.contains("append_list"), "must not use append_list with EVENT playlist: {flags}");
 }
@@ -2488,7 +2540,7 @@ async fn test_live_ffmpeg_http_put_ring_buffer_remux() {
     let srv = tokio::spawn(async move { axum::serve(crate::NoDelayListener(listener), app).await.unwrap() });
 
     let resp = sessions
-        .create_session(mkv_path.to_str().unwrap(), HashMap::new(), None, 0.0, false, AudioFallbackMode::Eac3, false, 0, true)
+        .create_session(mkv_path.to_str().unwrap(), HashMap::new(), None, 0.0, false, AudioFallbackMode::Eac3, false, 0, true, "any")
         .await
         .expect("live HTTP PUT remux session must start");
     assert_eq!(resp.playback_mode, "remux");
@@ -2844,7 +2896,7 @@ async fn test_session_stats_direct_vs_unknown_404_and_pacing_labels() {
     }).await;
 
     let created = sessions
-        .create_session(direct_url, HashMap::new(), None, 0.0, false, AudioFallbackMode::Eac3, false, 0, true)
+        .create_session(direct_url, HashMap::new(), None, 0.0, false, AudioFallbackMode::Eac3, false, 0, true, "any")
         .await
         .expect("direct play bypass must succeed without ffmpeg");
     assert_eq!(created.playback_mode, "direct");
@@ -3057,6 +3109,11 @@ async fn test_download_lifecycle_storage_and_local_resolution_override() {
         media_type: Some("movie".to_string()),
         season: None,
         episode: None,
+        series_id: None,
+        series_title: None,
+        poster: None,
+        year: None,
+        group_id: None,
         created_at: 100,
     };
     store.update(|s| { s.downloads.push(rec.clone()); Ok(()) }).await.unwrap();
@@ -3097,6 +3154,283 @@ async fn test_download_lifecycle_storage_and_local_resolution_override() {
     let after = store.read(|s| s.downloads.clone()).await;
     assert!(after.is_empty());
     assert_eq!(compute_download_storage_bytes(&after), 0);
+}
+
+#[tokio::test]
+async fn test_duplicate_movie_and_episode_download_prevention() {
+    use crate::downloads::{is_duplicate_download, DownloadManager, DownloadMediaHint};
+
+    let dir = temp_test_dir("downloads-duplicate");
+    let store = AppStore::load_from_path(dir.join("state.json"));
+    let make_record = |id: &str,
+                       imdb: &str,
+                       status: &str,
+                       season: Option<u32>,
+                       episode: Option<u32>| DownloadRecord {
+        id: id.to_string(),
+        title: format!("Title {id}"),
+        url: "https://example.com/video.mkv".to_string(),
+        headers: HashMap::new(),
+        mode: "direct".to_string(),
+        output_path: dir.join(format!("{id}.mkv")).display().to_string(),
+        subtitle_paths: Vec::new(),
+        status: status.to_string(),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        progress: 0.0,
+        error: None,
+        imdb_id: Some(imdb.to_string()),
+        media_type: Some((if season.is_some() { "episode" } else { "movie" }).to_string()),
+        season,
+        episode,
+        series_id: None,
+        series_title: None,
+        poster: None,
+        year: None,
+        group_id: None,
+        created_at: 10,
+    };
+
+    store
+        .update(|s| {
+            s.downloads
+                .push(make_record("dl_movie", "tt1000001", "completed", None, None));
+            s.downloads
+                .push(make_record("dl_ep", "tt2000002", "queued", Some(1), Some(1)));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let snapshot = store.read(|s| s.downloads.clone()).await;
+    assert!(is_duplicate_download(&snapshot, Some("tt1000001"), None, None));
+    assert!(!is_duplicate_download(
+        &snapshot,
+        Some("tt1000001"),
+        Some(1),
+        Some(1)
+    ));
+    assert!(is_duplicate_download(
+        &snapshot,
+        Some("tt2000002"),
+        Some(1),
+        Some(1)
+    ));
+    assert!(!is_duplicate_download(
+        &snapshot,
+        Some("tt2000002"),
+        Some(1),
+        Some(2)
+    ));
+    assert!(!is_duplicate_download(&snapshot, Some("tt9999999"), None, None));
+    assert!(!is_duplicate_download(&snapshot, None, None, None));
+
+    let mgr = DownloadManager::new(
+        store.clone(),
+        HttpClient::new(),
+        ToolPaths {
+            ffmpeg: None,
+            ffprobe: None,
+            dovi_tool: None,
+            dovi_rpu_available: false,
+            ffmpeg_version: None,
+        },
+    );
+    let (movie, movie_created) = mgr
+        .enqueue(
+            "Movie".to_string(),
+            "https://example.com/movie.mkv".to_string(),
+            HashMap::new(),
+            "direct".to_string(),
+            DownloadMediaHint {
+                imdb_id: Some("tt1000001".to_string()),
+                media_type: Some("movie".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!movie_created);
+    assert_eq!(movie.id, "dl_movie");
+
+    let (episode, episode_created) = mgr
+        .enqueue(
+            "Episode".to_string(),
+            "https://example.com/ep.mkv".to_string(),
+            HashMap::new(),
+            "direct".to_string(),
+            DownloadMediaHint {
+                imdb_id: Some("tt2000002".to_string()),
+                media_type: Some("episode".to_string()),
+                season: Some(1),
+                episode: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!episode_created);
+    assert_eq!(episode.id, "dl_ep");
+    assert_eq!(store.read(|s| s.downloads.len()).await, 2);
+
+    // Failed or cancelled jobs must not block a retry.
+    store
+        .update(|s| {
+            s.downloads.retain(|d| d.id != "dl_ep");
+            s.downloads.push(make_record(
+                "dl_failed",
+                "tt3000003",
+                "failed",
+                Some(2),
+                Some(3),
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let after = store.read(|s| s.downloads.clone()).await;
+    assert!(!is_duplicate_download(
+        &after,
+        Some("tt3000003"),
+        Some(2),
+        Some(3)
+    ));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn test_organized_season_folder_filename_and_macos_sanitization() {
+    use crate::downloads::{build_download_output_path, sanitize_path_component, DownloadMediaHint};
+    use std::path::PathBuf;
+
+    let series = sanitize_path_component("Star Wars: A/New \"Hope\"?");
+    assert!(!series.is_empty());
+    assert!(!series.contains('/'));
+    assert!(!series.contains(':'));
+    assert!(!series.contains('\\'));
+    assert!(!series.contains('"'));
+    assert!(!series.contains('?'));
+
+    let traversal = sanitize_path_component("../../etc/passwd");
+    assert!(!traversal.contains('/'));
+    assert!(!traversal.contains(".."));
+    assert!(!traversal.starts_with('.'));
+
+    let hint = DownloadMediaHint {
+        media_type: Some("episode".to_string()),
+        season: Some(1),
+        episode: Some(2),
+        series_title: Some("Star Wars: A/New \"Hope\"?".to_string()),
+        ..Default::default()
+    };
+    let path = build_download_output_path(
+        "/Users/test/Downloads",
+        "Ignored Display Title [1080p]",
+        "mkv",
+        &hint,
+        "dl_1",
+    );
+    assert_eq!(
+        path,
+        PathBuf::from("/Users/test/Downloads")
+            .join(&series)
+            .join("Season 01")
+            .join(format!("{series} - S01E02.mkv"))
+    );
+    assert!(path.to_string_lossy().contains("/Season 01/"));
+
+    let season9 = DownloadMediaHint {
+        season: Some(9),
+        episode: Some(10),
+        series_title: Some("Show".to_string()),
+        ..Default::default()
+    };
+    let p9 = build_download_output_path("/D", "Show S09E10", "mp4", &season9, "dl_2");
+    assert_eq!(
+        p9,
+        PathBuf::from("/D/Show/Season 09/Show - S09E10.mp4")
+    );
+
+    let movie = build_download_output_path(
+        "/D",
+        "Dune: Part Two [1080p]",
+        "mkv",
+        &DownloadMediaHint {
+            year: Some(2024),
+            ..Default::default()
+        },
+        "dl_3",
+    );
+    assert_eq!(
+        movie.file_name().and_then(|n| n.to_str()),
+        Some("Dune_ Part Two [1080p] (2024).mkv")
+    );
+}
+
+#[test]
+fn test_download_metadata_deserializes_old_and_new_state() {
+    let old_json = r#"{
+        "downloads": [{
+            "id": "dl_old",
+            "title": "Old Movie",
+            "url": "https://example.com/old.mkv",
+            "mode": "direct",
+            "output_path": "/tmp/Old Movie.mkv",
+            "status": "completed",
+            "downloaded_bytes": 123,
+            "total_bytes": 123,
+            "created_at": 42
+        }]
+    }"#;
+    let old: crate::store::PersistedState =
+        serde_json::from_str(old_json).expect("old state must parse");
+    assert_eq!(old.downloads.len(), 1);
+    let dl = &old.downloads[0];
+    assert_eq!(dl.id, "dl_old");
+    assert_eq!(dl.status, "completed");
+    assert!(dl.headers.is_empty());
+    assert!(dl.media_type.is_none());
+    assert!(dl.series_id.is_none());
+    assert!(dl.group_id.is_none());
+    assert!(dl.series_title.is_none());
+    assert!(dl.poster.is_none());
+    assert!(dl.year.is_none());
+    assert!(dl.season.is_none());
+    assert!(dl.episode.is_none());
+
+    let new_json = r#"{
+        "downloads": [{
+            "id": "dl_ep",
+            "title": "Show S01E02",
+            "url": "https://example.com/ep.mkv",
+            "mode": "direct",
+            "output_path": "/tmp/Show/Season 01/Show - S01E02.mkv",
+            "status": "queued",
+            "downloaded_bytes": 0,
+            "total_bytes": null,
+            "created_at": 7,
+            "media_type": "episode",
+            "series_id": "tt1234567",
+            "series_title": "Show",
+            "season": 1,
+            "episode": 2,
+            "group_id": "tt1234567:s1",
+            "poster": "https://example.com/poster.jpg",
+            "year": 2020
+        }]
+    }"#;
+    let new: crate::store::PersistedState =
+        serde_json::from_str(new_json).expect("new state must parse");
+    let dl = &new.downloads[0];
+    assert_eq!(dl.media_type.as_deref(), Some("episode"));
+    assert_eq!(dl.series_id.as_deref(), Some("tt1234567"));
+    assert_eq!(dl.series_title.as_deref(), Some("Show"));
+    assert_eq!(dl.group_id.as_deref(), Some("tt1234567:s1"));
+    assert_eq!(dl.poster.as_deref(), Some("https://example.com/poster.jpg"));
+    assert_eq!(dl.year, Some(2020));
+    assert_eq!(dl.season, Some(1));
+    assert_eq!(dl.episode, Some(2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3216,6 +3550,7 @@ async fn test_live_ffmpeg_to_axum_single_and_multi_audio_within_5s() {
             false,
             0,
             true,
+            "any",
         )
         .await
         .expect("single-audio live ffmpeg->ingest->axum session must succeed");
@@ -3821,6 +4156,7 @@ async fn test_session_stats_local_file_reports_local_disk_source() {
             false,
             0,
             true,
+            "any",
         )
         .await
         .expect("local direct-play bypass must succeed without ffmpeg");

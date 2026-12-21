@@ -594,6 +594,16 @@ pub struct DownloadRecord {
     pub season: Option<u32>,
     #[serde(default)]
     pub episode: Option<u32>,
+    #[serde(default)]
+    pub series_id: Option<String>,
+    #[serde(default)]
+    pub series_title: Option<String>,
+    #[serde(default)]
+    pub poster: Option<String>,
+    #[serde(default)]
+    pub year: Option<u32>,
+    #[serde(default)]
+    pub group_id: Option<String>,
     pub created_at: u64,
 }
 

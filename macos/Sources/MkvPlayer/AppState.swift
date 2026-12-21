@@ -2,6 +2,14 @@ import AppKit
 import Foundation
 import SwiftUI
 
+private enum DownloadPreparationError: LocalizedError {
+    case noStream
+
+    var errorDescription: String? {
+        "No downloadable stream was found."
+    }
+}
+
 enum AppTab: String, CaseIterable, Identifiable {
     case home = "Home"
     case tvShows = "TV Shows"
@@ -192,7 +200,11 @@ final class AppState: ObservableObject {
 
     // Downloads
     @Published var downloads: [DownloadRecord] = []
+    @Published var downloadBatchProgress: String? = nil
+    @Published var isShowingDownloadPicker: Bool = false
+    @Published var downloadPickerStreams: [StreamCandidate] = []
     private var downloadsPollTask: Task<Void, Never>?
+    private var downloadBatchTask: Task<Void, Never>?
     private var detailsPrewarmTask: Task<Void, Never>?
 
     // Settings / Addons / Plugins / Providers
@@ -329,8 +341,30 @@ final class AppState: ObservableObject {
 
     // MARK: - Home & Debounced Search
 
+    private static let catalogCachePrefix = "com.prismplayer.catalogCache"
+
+    private func loadCachedCatalog(_ type: String) -> [CatalogItem] {
+        guard let data = UserDefaults.standard.data(forKey: "\(Self.catalogCachePrefix).\(type)"),
+              let items = try? JSONDecoder().decode([CatalogItem].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    private func saveCachedCatalog(_ type: String, _ items: [CatalogItem]) {
+        guard !items.isEmpty, let data = try? JSONEncoder().encode(items) else { return }
+        UserDefaults.standard.set(data, forKey: "\(Self.catalogCachePrefix).\(type)")
+    }
+
     func loadHome() async {
-        isLoadingHome = true
+        // Stale-while-revalidate: show cached catalogs immediately, then refresh from proxy.
+        let cachedMovies = popularMovies.isEmpty ? loadCachedCatalog("movie") : popularMovies
+        let cachedSeries = popularSeries.isEmpty ? loadCachedCatalog("series") : popularSeries
+        let cachedAnime = animeCatalog.isEmpty ? loadCachedCatalog("anime") : animeCatalog
+        if popularMovies.isEmpty, !cachedMovies.isEmpty { popularMovies = cachedMovies }
+        if popularSeries.isEmpty, !cachedSeries.isEmpty { popularSeries = cachedSeries }
+        if animeCatalog.isEmpty, !cachedAnime.isEmpty { animeCatalog = cachedAnime }
+        isLoadingHome = popularMovies.isEmpty && popularSeries.isEmpty && animeCatalog.isEmpty
         defer { isLoadingHome = false }
         async let moviesTask = try? proxy.fetchCatalog(type: "movie", catalog: "top")
         async let seriesTask = try? proxy.fetchCatalog(type: "series", catalog: "top")
@@ -340,9 +374,18 @@ final class AppState: ObservableObject {
         async let upNextTask = proxy.fetchUpNext()
         async let syncTask = try? proxy.fetchSyncStatus()
 
-        if let m = await moviesTask { popularMovies = Array(m.prefix(24)) }
-        if let s = await seriesTask { popularSeries = Array(s.prefix(24)) }
-        if let a = await animeTask { animeCatalog = Array(a.prefix(24)) }
+        if let m = await moviesTask {
+            popularMovies = Array(m.prefix(24))
+            saveCachedCatalog("movie", popularMovies)
+        }
+        if let s = await seriesTask {
+            popularSeries = Array(s.prefix(24))
+            saveCachedCatalog("series", popularSeries)
+        }
+        if let a = await animeTask {
+            animeCatalog = Array(a.prefix(24))
+            saveCachedCatalog("anime", animeCatalog)
+        }
         if let l = await listTask { myList = l }
         if let cw = await cwTask { continueWatching = cw }
         let un = await upNextTask
@@ -382,9 +425,13 @@ final class AppState: ObservableObject {
         async let movies = try? proxy.fetchCatalog(type: "movie", catalog: "top", search: q)
         async let series = try? proxy.fetchCatalog(type: "series", catalog: "top", search: q)
         async let anime = try? proxy.fetchCatalog(type: "anime", catalog: "top", search: q)
-        searchMovies = (await movies) ?? []
-        searchSeries = (await series) ?? []
-        searchAnime = (await anime) ?? []
+        let moviesResult = await movies
+        let seriesResult = await series
+        let animeResult = await anime
+        guard !Task.isCancelled else { return }
+        searchMovies = moviesResult ?? []
+        searchSeries = seriesResult ?? []
+        searchAnime = animeResult ?? []
     }
 
     // MARK: - Details & Streams
@@ -964,6 +1011,397 @@ final class AppState: ObservableObject {
 
     // MARK: - Downloads
 
+    /// Newest active/completed download record for a movie or a specific series episode.
+    func latestDownload(imdbId: String?, season: Int? = nil, episode: Int? = nil) -> DownloadRecord? {
+        guard let imdbId = imdbId?.trimmingCharacters(in: .whitespacesAndNewlines), !imdbId.isEmpty else {
+            return nil
+        }
+        let matches = downloads.filter { dl in
+            dl.imdbId == imdbId && dl.season == season && dl.episode == episode
+        }
+        return matches.first(where: { ["queued", "downloading", "paused", "completed"].contains($0.status) }) ?? matches.first
+    }
+
+    private func downloadableStreams(from streams: [StreamCandidate]) -> [StreamCandidate] {
+        streams.filter { stream in
+            let hasURL = !(stream.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasHash = !(stream.infoHash ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return hasURL || hasHash
+        }
+    }
+
+    private func bestDownloadableStream(from streams: [StreamCandidate]) -> StreamCandidate? {
+        downloadableStreams(from: streams).first
+    }
+
+    private func releaseYear(_ year: String?) -> Int? {
+        Self.releaseYear(year)
+    }
+
+    private nonisolated static func releaseYear(_ year: String?) -> Int? {
+        guard let year else { return nil }
+        return Int(year.prefix(4))
+    }
+
+    private nonisolated static func isHlsURL(_ url: String) -> Bool {
+        URL(string: url)?.path.lowercased().hasSuffix(".m3u8") ?? false
+    }
+
+    private nonisolated static func downloadGroupID(seriesID: String, season: Int) -> String {
+        "\(seriesID):s\(season)"
+    }
+
+    private nonisolated static func buildDownloadTitle(details: MediaDetails, episode: EpisodeInfo?, quality: String) -> String {
+        let q = quality.trimmingCharacters(in: .whitespacesAndNewlines)
+        let qualitySuffix = q.isEmpty ? "" : " [\(q)]"
+        if let ep = episode {
+            let code = String(format: "S%02dE%02d", ep.season, ep.episode)
+            return "\(details.name) \(code) - \(ep.title)\(qualitySuffix)"
+        }
+        return "\(details.name)\(qualitySuffix)"
+    }
+
+    private func resolveDownloadSource(
+        stream: StreamCandidate,
+        details: MediaDetails
+    ) async throws -> (url: String, mode: String, headers: [String: String]) {
+        try await Self.resolveDownloadSource(proxy: proxy, stream: stream, detailsName: details.name)
+    }
+
+    private nonisolated static func resolveDownloadSource(
+        proxy: ProxyClient,
+        stream: StreamCandidate,
+        detailsName: String
+    ) async throws -> (url: String, mode: String, headers: [String: String]) {
+        if let raw = stream.url?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return (raw, stream.isHls ? "hls" : "direct", stream.headers)
+        }
+        if let hash = stream.infoHash?.trimmingCharacters(in: .whitespacesAndNewlines), !hash.isEmpty {
+            let resolved = try await proxy.resolveMagnet(
+                infoHash: hash,
+                name: detailsName,
+                fileIdx: stream.fileIdx,
+                sources: stream.sources ?? []
+            )
+            let mode = (stream.isHls || isHlsURL(resolved.url)) ? "hls" : "direct"
+            return (resolved.url, mode, stream.headers)
+        }
+        throw DownloadPreparationError.noStream
+    }
+
+    private nonisolated static func pickDownloadableStream(from streams: [StreamCandidate]) -> StreamCandidate? {
+        streams.first(where: { !($0.url ?? "").isEmpty })
+            ?? streams.first(where: { !($0.infoHash ?? "").isEmpty })
+    }
+
+    @discardableResult
+    private func enqueueResolvedDownload(
+        stream: StreamCandidate,
+        details: MediaDetails,
+        episode: EpisodeInfo?,
+        announce: Bool,
+        refresh: Bool
+    ) async -> DownloadRecord? {
+        let season = episode?.season
+        let episodeNumber = episode?.episode
+        if let existing = latestDownload(imdbId: details.id, season: season, episode: episodeNumber),
+           ["queued", "downloading", "paused", "completed"].contains(existing.status) {
+            if announce {
+                bannerInfo = existing.status == "completed"
+                    ? "Already downloaded: \(existing.title)"
+                    : "Already in Downloads: \(existing.title)"
+            }
+            return existing
+        }
+        do {
+            let source = try await resolveDownloadSource(stream: stream, details: details)
+            let title = Self.buildDownloadTitle(details: details, episode: episode, quality: stream.quality)
+            let isEpisode = episode != nil
+            let record = try await proxy.enqueueDownload(
+                title: title,
+                url: source.url,
+                headers: source.headers,
+                mode: source.mode,
+                imdbId: details.id,
+                mediaType: isEpisode ? "episode" : "movie",
+                season: season,
+                episode: episodeNumber,
+                seriesId: isEpisode ? details.id : nil,
+                seriesTitle: isEpisode ? details.name : nil,
+                poster: details.poster,
+                year: releaseYear(details.year),
+                groupId: isEpisode ? Self.downloadGroupID(seriesID: details.id, season: season ?? 0) : nil
+            )
+            if refresh {
+                await refreshDownloads()
+            } else {
+                downloads.insert(record, at: 0)
+            }
+            if announce {
+                bannerInfo = "Added '\(title)' to Downloads"
+            }
+            return record
+        } catch {
+            if announce {
+                bannerError = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    /// Download a chosen stream for a movie or the selected/current episode.
+    func downloadStream(_ stream: StreamCandidate, details: MediaDetails, episode: EpisodeInfo? = nil) {
+        Task {
+            _ = await enqueueResolvedDownload(
+                stream: stream,
+                details: details,
+                episode: episode,
+                announce: true,
+                refresh: true
+            )
+        }
+    }
+
+    /// Confirm a stream from the quick movie download sheet.
+    func downloadPickedStream(_ stream: StreamCandidate, details: MediaDetails) {
+        isShowingDownloadPicker = false
+        downloadStream(stream, details: details)
+    }
+
+    /// Hero Download button: use the top hardware-profile-matched stream, or ask the
+    /// user to pick when several valid streams exist for a movie.
+    func downloadSelected(details: MediaDetails) {
+        let episode = details.type == "series" ? selectedEpisode : nil
+        let valid = downloadableStreams(from: filteredStreams)
+        if valid.isEmpty {
+            if details.type == "series", let episode {
+                downloadEpisode(episode, details: details)
+                return
+            }
+            bannerError = "No downloadable stream found. Refresh streams and try again."
+            return
+        }
+        if valid.count == 1 || details.type == "series" {
+            downloadStream(valid[0], details: details, episode: episode)
+            return
+        }
+        downloadPickerStreams = valid
+        isShowingDownloadPicker = true
+    }
+
+    private struct PreparedEpisodeDownload {
+        let stream: StreamCandidate
+        let url: String
+        let mode: String
+        let headers: [String: String]
+    }
+
+    /// Off-main-actor episode resolution: fetch streams (Hardware Profile filtered),
+    /// pick the best downloadable source, and resolve P2P/Debrid links.
+    private nonisolated static func prepareEpisodeDownload(
+        proxy: ProxyClient,
+        details: MediaDetails,
+        episode: EpisodeInfo,
+        year: Int?,
+        displayMaxHeight: Int?,
+        displayHdr: Bool?
+    ) async -> PreparedEpisodeDownload? {
+        do {
+            let resp = try await proxy.fetchStreams(
+                type: "series",
+                imdbId: details.id,
+                season: episode.season,
+                episode: episode.episode,
+                title: details.name,
+                year: year,
+                displayMaxHeight: displayMaxHeight,
+                displayHdr: displayHdr
+            )
+            guard let stream = pickDownloadableStream(from: resp.streams) else { return nil }
+            let source = try await resolveDownloadSource(
+                proxy: proxy,
+                stream: stream,
+                detailsName: details.name
+            )
+            return PreparedEpisodeDownload(stream: stream, url: source.url, mode: source.mode, headers: source.headers)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Fetch streams for one episode and download the best available source.
+    func downloadEpisode(_ episode: EpisodeInfo, details: MediaDetails) {
+        let season = episode.season
+        let episodeNumber = episode.episode
+        if let existing = latestDownload(imdbId: details.id, season: season, episode: episodeNumber),
+           ["queued", "downloading", "paused", "completed"].contains(existing.status) {
+            bannerInfo = existing.status == "completed"
+                ? "Already downloaded: \(existing.title)"
+                : "Already in Downloads: \(existing.title)"
+            return
+        }
+        let code = String(format: "S%02dE%02d", season, episodeNumber)
+        Task {
+            bannerInfo = "Finding downloadable stream for \(code)…"
+            do {
+                let resp = try await proxy.fetchStreams(
+                    type: "series",
+                    imdbId: details.id,
+                    season: season,
+                    episode: episodeNumber,
+                    title: details.name,
+                    year: releaseYear(details.year)
+                )
+                guard let stream = bestDownloadableStream(from: resp.streams) else {
+                    bannerInfo = nil
+                    bannerError = "No downloadable stream found for \(code)."
+                    return
+                }
+                bannerInfo = nil
+                _ = await enqueueResolvedDownload(
+                    stream: stream,
+                    details: details,
+                    episode: episode,
+                    announce: true,
+                    refresh: true
+                )
+            } catch {
+                bannerInfo = nil
+                bannerError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Queue every episode in one season.
+    func downloadSeason(_ season: Int, details: MediaDetails) {
+        let episodes = details.episodes.filter { $0.season == season }
+        guard !episodes.isEmpty else {
+            bannerError = "Season \(season) has no episodes to download."
+            return
+        }
+        startDownloadBatch(details: details, episodes: episodes, batchLabel: "Season \(season)", successLabel: "Season \(season)")
+    }
+
+    /// Queue every episode in every season of a series.
+    func downloadSeries(_ details: MediaDetails) {
+        guard !details.episodes.isEmpty else {
+            bannerError = "This series has no episodes to download."
+            return
+        }
+        startDownloadBatch(details: details, episodes: details.episodes, batchLabel: "Series", successLabel: details.name)
+    }
+
+    private func startDownloadBatch(
+        details: MediaDetails,
+        episodes: [EpisodeInfo],
+        batchLabel: String,
+        successLabel: String
+    ) {
+        guard downloadBatchProgress == nil else {
+            bannerInfo = "A download batch is already running."
+            return
+        }
+        let ordered = episodes.sorted {
+            if $0.season != $1.season { return $0.season < $1.season }
+            return $0.episode < $1.episode
+        }
+        let existingKeys = Set(downloads.compactMap { dl -> String? in
+            guard dl.imdbId == details.id,
+                  ["queued", "downloading", "paused", "completed"].contains(dl.status),
+                  let s = dl.season, let e = dl.episode else { return nil }
+            return "\(s)-\(e)"
+        })
+        let proxy = self.proxy
+        let displayOverride: (Int?, Bool?) = {
+            guard settings.hardwareAdaptDisplay else { return (nil, nil) }
+            let d = HardwareMonitor.currentDisplayInfo()
+            return (d.maxRecommendedHeight, d.isHDRCapable)
+        }()
+        let year = releaseYear(details.year)
+        let total = ordered.count
+        downloadBatchProgress = "\(batchLabel): 0/\(total)"
+
+        downloadBatchTask = Task { [weak self] in
+            guard let self else { return }
+            var queued = 0
+            var skipped = 0
+            var unavailable = 0
+            for (index, episode) in ordered.enumerated() {
+                if Task.isCancelled { break }
+                let code = String(format: "S%02dE%02d", episode.season, episode.episode)
+                self.downloadBatchProgress = "\(batchLabel): \(index + 1)/\(total) • \(code)"
+                if existingKeys.contains("\(episode.season)-\(episode.episode)") {
+                    skipped += 1
+                    continue
+                }
+                let prepared = await Task.detached(priority: .utility) {
+                    await AppState.prepareEpisodeDownload(
+                        proxy: proxy,
+                        details: details,
+                        episode: episode,
+                        year: year,
+                        displayMaxHeight: displayOverride.0,
+                        displayHdr: displayOverride.1
+                    )
+                }.value
+                if Task.isCancelled { break }
+                guard let prepared else {
+                    unavailable += 1
+                    continue
+                }
+                do {
+                    let title = AppState.buildDownloadTitle(
+                        details: details,
+                        episode: episode,
+                        quality: prepared.stream.quality
+                    )
+                    _ = try await proxy.enqueueDownload(
+                        title: title,
+                        url: prepared.url,
+                        headers: prepared.headers,
+                        mode: prepared.mode,
+                        imdbId: details.id,
+                        mediaType: "episode",
+                        season: episode.season,
+                        episode: episode.episode,
+                        seriesId: details.id,
+                        seriesTitle: details.name,
+                        poster: details.poster,
+                        year: year,
+                        groupId: AppState.downloadGroupID(seriesID: details.id, season: episode.season)
+                    )
+                    queued += 1
+                } catch {
+                    unavailable += 1
+                }
+            }
+            self.downloadBatchProgress = nil
+            self.downloadBatchTask = nil
+            if Task.isCancelled {
+                self.bannerInfo = "Stopped remaining downloads."
+                await self.refreshDownloads()
+                return
+            }
+            let summary: String
+            if queued > 0 && skipped == 0 && unavailable == 0 {
+                summary = "Queued \(queued) episodes for \(successLabel)"
+            } else {
+                var parts: [String] = []
+                if queued > 0 { parts.append("\(queued) queued") }
+                if skipped > 0 { parts.append("\(skipped) already in Downloads") }
+                if unavailable > 0 { parts.append("\(unavailable) unavailable") }
+                if parts.isEmpty { parts.append("No new episodes were queued for \(successLabel)") }
+                summary = parts.joined(separator: ", ")
+            }
+            if queued > 0 || skipped > 0 {
+                self.bannerInfo = summary
+            } else {
+                self.bannerError = summary
+            }
+            await self.refreshDownloads()
+        }
+    }
+
     func enqueueDownload(
         title: String,
         url: String,
@@ -1022,6 +1460,35 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Pause every queued/downloading item in a season or series group.
+    func pauseDownloadGroup(_ items: [DownloadRecord]) {
+        let ids = items
+            .filter { $0.status == "queued" || $0.status == "downloading" }
+            .map(\.id)
+        guard !ids.isEmpty else { return }
+        Task {
+            for id in ids {
+                try? await proxy.pauseDownload(id: id)
+            }
+            await refreshDownloads()
+        }
+    }
+
+    /// Cancel the active batch resolver and delete all queued/paused/downloading items in a group.
+    func cancelDownloadGroup(_ items: [DownloadRecord]) {
+        downloadBatchTask?.cancel()
+        let ids = items
+            .filter { $0.status != "completed" && $0.status != "failed" }
+            .map(\.id)
+        guard !ids.isEmpty else { return }
+        Task {
+            for id in ids {
+                try? await proxy.deleteDownload(id: id, removeFile: true)
+            }
+            await refreshDownloads()
+        }
+    }
+
     private func startDownloadsPolling() {
         downloadsPollTask?.cancel()
         downloadsPollTask = Task {
@@ -1047,6 +1514,7 @@ final class AppState: ObservableObject {
             if let k = KeychainHelper.load(account: "jellyfin_token"), !k.isEmpty { s.jellyfinToken = k }
             if let k = KeychainHelper.load(account: "emby_token"), !k.isEmpty { s.embyToken = k }
             if let k = KeychainHelper.load(account: "plex_token"), !k.isEmpty { s.plexToken = k }
+            if let k = KeychainHelper.load(account: "tmdb_api_key"), !k.isEmpty { s.tmdbApiKey = k }
             if let k = KeychainHelper.load(account: "anilist_access_token"), !k.isEmpty { s.anilistAccessToken = k }
             if let k = KeychainHelper.load(account: "trakt_access_token"), !k.isEmpty { s.traktAccessToken = k }
             if let k = KeychainHelper.load(account: "trakt_refresh_token"), !k.isEmpty { s.traktRefreshToken = k }
@@ -1182,6 +1650,7 @@ final class AppState: ObservableObject {
             KeychainHelper.save(account: "jellyfin_token", secret: settings.jellyfinToken)
             KeychainHelper.save(account: "emby_token", secret: settings.embyToken)
             KeychainHelper.save(account: "plex_token", secret: settings.plexToken)
+            KeychainHelper.save(account: "tmdb_api_key", secret: settings.tmdbApiKey)
             KeychainHelper.save(account: "anilist_access_token", secret: settings.anilistAccessToken)
             KeychainHelper.save(account: "trakt_access_token", secret: settings.traktAccessToken)
             KeychainHelper.save(account: "trakt_refresh_token", secret: settings.traktRefreshToken)

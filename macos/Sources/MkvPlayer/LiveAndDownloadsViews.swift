@@ -143,6 +143,14 @@ struct LiveTVView: View {
     }
 }
 
+private struct DownloadGroup: Identifiable {
+    let id: String
+    let title: String
+    let season: Int?
+    let isSeriesGroup: Bool
+    let items: [DownloadRecord]
+}
+
 struct DownloadsView: View {
     @ObservedObject var appState: AppState
 
@@ -192,77 +200,159 @@ struct DownloadsView: View {
                     Image(systemName: "arrow.down.circle")
                         .font(.system(size: 38, weight: .ultraLight))
                         .foregroundStyle(AIOTheme.textTertiary)
-                    Text("Click the download icon on any stream row to save it locally with sidecar subtitles.")
+                    Text("Use Download on a movie, episode, or full season in Details, or click the download icon on any stream row.")
                         .font(.system(size: 13))
                         .foregroundStyle(AIOTheme.textSecondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 10) {
-                        ForEach(appState.downloads) { dl in
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(dl.title)
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(AIOTheme.textPrimary)
-                                        HStack(spacing: 6) {
-                                            BadgePill(text: dl.mode.uppercased(), monospaced: true)
-                                            BadgePill(
-                                                text: dl.status.capitalized,
-                                                background: dl.status == "completed" ? AIOTheme.cachedTint : (dl.status == "failed" ? AIOTheme.danger.opacity(0.25) : AIOTheme.accentSurface),
-                                                border: dl.status == "completed" ? AIOTheme.cachedBorder : AIOTheme.border,
-                                                foreground: dl.status == "completed" ? AIOTheme.cachedText : AIOTheme.textPrimary
-                                            )
-                                            Text("\(formatBytes(dl.downloadedBytes))\(dl.totalBytes.map { " / " + formatBytes($0) } ?? "")")
-                                                .font(.system(size: 11).monospacedDigit())
+                    LazyVStack(spacing: 16) {
+                        ForEach(groups) { group in
+                            VStack(alignment: .leading, spacing: 8) {
+                                if group.isSeriesGroup {
+                                    HStack(spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(group.title)
+                                                .font(.system(size: 14, weight: .bold))
+                                                .foregroundStyle(AIOTheme.textPrimary)
+                                            let active = group.items.filter { $0.status == "queued" || $0.status == "downloading" || $0.status == "paused" }.count
+                                            let done = group.items.filter { $0.status == "completed" }.count
+                                            Text("\(done)/\(group.items.count) downloaded\(active > 0 ? " • \(active) active" : "")")
+                                                .font(.system(size: 11))
                                                 .foregroundStyle(AIOTheme.textTertiary)
-                                            if !dl.subtitlePaths.isEmpty {
-                                                MetaPill(text: "\(dl.subtitlePaths.count) sub(s)", icon: "captions.bubble")
-                                            }
+                                        }
+                                        Spacer()
+                                        if group.items.contains(where: { $0.status == "queued" || $0.status == "downloading" }) {
+                                            Button("Pause Season") { appState.pauseDownloadGroup(group.items) }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                        }
+                                        if group.items.contains(where: { $0.status != "completed" && $0.status != "failed" }) {
+                                            Button("Cancel Remaining") { appState.cancelDownloadGroup(group.items) }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
                                         }
                                     }
-                                    Spacer()
-                                    if dl.status == "downloading" || dl.status == "queued" {
-                                        Button("Pause") { appState.pauseDownload(dl.id) }
-                                            .buttonStyle(.bordered)
-                                    } else if dl.status == "paused" || dl.status == "failed" {
-                                        Button("Resume") { appState.resumeDownload(dl.id) }
-                                            .buttonStyle(.bordered)
-                                    } else if dl.status == "completed" {
-                                        Button {
-                                            appState.playLocalDownload(dl)
-                                        } label: {
-                                            Label("Play", systemImage: "play.fill")
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                    }
-                                    Button {
-                                        appState.deleteDownload(dl.id, removeFile: true)
-                                    } label: {
-                                        Image(systemName: "trash")
-                                            .foregroundStyle(AIOTheme.textTertiary)
-                                    }
-                                    .buttonStyle(.plain)
+                                    .padding(.top, 4)
                                 }
-
-                                if dl.status == "downloading" || dl.progress > 0 {
-                                    ProgressView(value: dl.progress)
-                                        .tint(AIOTheme.accentBright)
-                                }
-                                if let err = dl.error {
-                                    Text(err).font(.system(size: 11)).foregroundStyle(AIOTheme.danger)
+                                ForEach(group.items) { dl in
+                                    downloadRow(dl)
                                 }
                             }
-                            .padding(14)
-                            .aioCard()
                         }
                     }
                 }
             }
         }
         .padding(24)
+    }
+
+    private var groups: [DownloadGroup] {
+        var order: [String] = []
+        var buckets: [String: [DownloadRecord]] = [:]
+        for dl in appState.downloads {
+            let key: String
+            if let gid = dl.groupId, !gid.isEmpty {
+                key = gid
+            } else if let sid = dl.seriesId, let season = dl.season {
+                key = "\(sid):s\(season)"
+            } else {
+                key = "single:\(dl.id)"
+            }
+            if buckets[key] == nil { order.append(key) }
+            buckets[key, default: []].append(dl)
+        }
+        return order.map { key in
+            let items = (buckets[key] ?? []).sorted { a, b in
+                let ae = a.episode ?? Int.max
+                let be = b.episode ?? Int.max
+                if ae != be { return ae < be }
+                return a.createdAt > b.createdAt
+            }
+            let first = items[0]
+            let isSeries = first.groupId != nil || (first.seriesId != nil && first.season != nil)
+            let baseTitle: String
+            if let seriesTitle = first.seriesTitle, !seriesTitle.isEmpty {
+                baseTitle = seriesTitle
+            } else if let sid = first.seriesId, !sid.isEmpty {
+                baseTitle = first.title.components(separatedBy: " S").first ?? first.title
+            } else {
+                baseTitle = first.title
+            }
+            let title: String
+            if isSeries, let season = first.season {
+                title = "\(baseTitle) — Season \(season)"
+            } else {
+                title = first.title
+            }
+            return DownloadGroup(
+                id: key,
+                title: title,
+                season: first.season,
+                isSeriesGroup: isSeries,
+                items: items
+            )
+        }
+    }
+
+    private func downloadRow(_ dl: DownloadRecord) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(dl.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(AIOTheme.textPrimary)
+                    HStack(spacing: 6) {
+                        BadgePill(text: dl.mode.uppercased(), monospaced: true)
+                        BadgePill(
+                            text: dl.status.capitalized,
+                            background: dl.status == "completed" ? AIOTheme.cachedTint : (dl.status == "failed" ? AIOTheme.danger.opacity(0.25) : AIOTheme.accentSurface),
+                            border: dl.status == "completed" ? AIOTheme.cachedBorder : AIOTheme.border,
+                            foreground: dl.status == "completed" ? AIOTheme.cachedText : AIOTheme.textPrimary
+                        )
+                        Text("\(formatBytes(dl.downloadedBytes))\(dl.totalBytes.map { " / " + formatBytes($0) } ?? "")")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(AIOTheme.textTertiary)
+                        if !dl.subtitlePaths.isEmpty {
+                            MetaPill(text: "\(dl.subtitlePaths.count) sub(s)", icon: "captions.bubble")
+                        }
+                    }
+                }
+                Spacer()
+                if dl.status == "downloading" || dl.status == "queued" {
+                    Button("Pause") { appState.pauseDownload(dl.id) }
+                        .buttonStyle(.bordered)
+                } else if dl.status == "paused" || dl.status == "failed" {
+                    Button("Resume") { appState.resumeDownload(dl.id) }
+                        .buttonStyle(.bordered)
+                } else if dl.status == "completed" {
+                    Button {
+                        appState.playLocalDownload(dl)
+                    } label: {
+                        Label("Play", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Button {
+                    appState.deleteDownload(dl.id, removeFile: true)
+                } label: {
+                    Image(systemName: "trash")
+                        .foregroundStyle(AIOTheme.textTertiary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if dl.status == "downloading" || dl.progress > 0 {
+                ProgressView(value: dl.progress)
+                    .tint(AIOTheme.accentBright)
+            }
+            if let err = dl.error {
+                Text(err).font(.system(size: 11)).foregroundStyle(AIOTheme.danger)
+            }
+        }
+        .padding(14)
+        .aioCard()
     }
 
     private func formatBytes(_ bytes: UInt64) -> String {

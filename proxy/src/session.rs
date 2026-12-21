@@ -340,6 +340,7 @@ impl SessionManager {
         night_mode: bool,
         audio_offset_ms: i32,
         replace_existing: bool,
+        preferred_audio_lang: &str,
     ) -> Result<SessionResponse, ApiError> {
         let probe = match self.probe_cache.get(raw_url).await {
             Some(cached) => cached,
@@ -355,7 +356,8 @@ impl SessionManager {
             self.cleanup_all().await;
         }
 
-        let selected_audio_stream_index = pick_audio_index(&probe, audio_stream_index);
+        let selected_audio_stream_index =
+            pick_audio_index(&probe, audio_stream_index, preferred_audio_lang);
         let seek_clamped = seek_seconds.max(0.0);
         let clamped_offset_ms = audio_offset_ms.clamp(-500, 500);
 
@@ -625,7 +627,7 @@ impl SessionManager {
             let mut guard = arc.lock().await;
             let seek_clamped = position_seconds.max(0.0);
             let new_audio_idx = match audio_stream_index {
-                Some(idx) => pick_audio_index(&guard.probe, Some(idx)),
+                Some(idx) => pick_audio_index(&guard.probe, Some(idx), ""),
                 None => guard.selected_audio_stream_index,
             };
             let new_dv_convert = dv_p7_convert.unwrap_or(guard.dv_p7_convert);
@@ -1017,30 +1019,92 @@ fn next_session_id() -> String {
     format!("s{ts:x}-{seq}")
 }
 
-fn pick_audio_index(probe: &ProbeReport, requested: Option<usize>) -> Option<usize> {
-    if let Some(req) = requested {
-        if probe.audio_streams.iter().any(|a| a.stream_index == req) {
-            return Some(req);
-        }
+fn lang_family(tag: &str) -> &str {
+    match tag {
+        "en" | "eng" | "english" => "en",
+        "ja" | "jpn" | "jp" | "japanese" => "ja",
+        "es" | "spa" | "spanish" => "es",
+        "fr" | "fre" | "fra" | "french" => "fr",
+        "de" | "ger" | "deu" | "german" => "de",
+        "hi" | "hin" | "hindi" => "hi",
+        "ar" | "ara" | "arabic" => "ar",
+        "pt" | "por" | "portuguese" => "pt",
+        "it" | "ita" | "italian" => "it",
+        "ko" | "kor" | "korean" => "ko",
+        "zh" | "chi" | "zho" | "chinese" => "zh",
+        "ru" | "rus" | "russian" => "ru",
+        "tr" | "tur" | "turkish" => "tr",
+        "pl" | "pol" | "polish" => "pl",
+        "nl" | "dut" | "nld" | "dutch" => "nl",
+        "sv" | "swe" | "swedish" => "sv",
+        "no" | "nor" | "nb" | "nob" | "norwegian" => "no",
+        "da" | "dan" | "danish" => "da",
+        "fi" | "fin" | "finnish" => "fi",
+        "cs" | "cze" | "ces" | "czech" => "cs",
+        "el" | "gre" | "ell" | "greek" => "el",
+        "he" | "heb" | "hebrew" => "he",
+        "th" | "tha" | "thai" => "th",
+        "vi" | "vie" | "vietnamese" => "vi",
+        "uk" | "ukr" | "ukrainian" => "uk",
+        "ro" | "rum" | "ron" | "romanian" => "ro",
+        "hu" | "hun" | "hungarian" => "hu",
+        other => other,
     }
-    if let Some(a) = probe
-        .audio_streams
+}
+
+fn audio_matches_language(audio: &crate::probe::AudioStreamInfo, preferred: &str) -> bool {
+    let pref = preferred.trim().to_ascii_lowercase();
+    if pref.is_empty() || pref == "any" {
+        return false;
+    }
+    let Some(lang) = audio.language.as_deref() else {
+        return false;
+    };
+    let lang = lang.trim().to_ascii_lowercase();
+    if lang.is_empty() {
+        return false;
+    }
+    lang == pref || lang_family(&lang) == lang_family(&pref)
+}
+
+fn pick_best_audio<'a>(
+    streams: impl Iterator<Item = &'a crate::probe::AudioStreamInfo>,
+) -> Option<usize> {
+    let streams: Vec<&crate::probe::AudioStreamInfo> = streams.collect();
+    if let Some(a) = streams
         .iter()
         .find(|a| a.is_default && a.is_atmos && a.codec == "eac3")
     {
         return Some(a.stream_index);
     }
-    if let Some(a) = probe
-        .audio_streams
-        .iter()
-        .find(|a| a.is_atmos && a.codec == "eac3")
-    {
+    if let Some(a) = streams.iter().find(|a| a.is_atmos && a.codec == "eac3") {
         return Some(a.stream_index);
     }
-    if let Some(a) = probe.audio_streams.iter().find(|a| a.is_default) {
+    if let Some(a) = streams.iter().find(|a| a.is_default) {
         return Some(a.stream_index);
     }
-    probe.audio_streams.first().map(|a| a.stream_index)
+    streams.first().map(|a| a.stream_index)
+}
+
+pub(crate) fn pick_audio_index(
+    probe: &ProbeReport,
+    requested: Option<usize>,
+    preferred_lang: &str,
+) -> Option<usize> {
+    if let Some(req) = requested {
+        if probe.audio_streams.iter().any(|a| a.stream_index == req) {
+            return Some(req);
+        }
+    }
+    if let Some(idx) = pick_best_audio(
+        probe
+            .audio_streams
+            .iter()
+            .filter(|a| audio_matches_language(a, preferred_lang)),
+    ) {
+        return Some(idx);
+    }
+    pick_best_audio(probe.audio_streams.iter())
 }
 
 #[allow(clippy::too_many_arguments)]

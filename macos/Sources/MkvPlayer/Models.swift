@@ -391,6 +391,7 @@ struct CreateSessionRequest: Encodable {
     let audioFallback: String?
     let nightMode: Bool?
     let audioOffsetMs: Int?
+    let preferredAudioLang: String?
 
     enum CodingKeys: String, CodingKey {
         case url
@@ -401,6 +402,7 @@ struct CreateSessionRequest: Encodable {
         case audioFallback = "audio_fallback"
         case nightMode = "night_mode"
         case audioOffsetMs = "audio_offset_ms"
+        case preferredAudioLang = "preferred_audio_lang"
     }
 }
 
@@ -978,7 +980,7 @@ struct StreamsResponse: Decodable {
     }
 }
 
-struct CatalogItem: Decodable, Identifiable, Hashable {
+struct CatalogItem: Codable, Identifiable, Hashable {
     let id: String
     let type: String
     let name: String
@@ -1130,6 +1132,11 @@ struct DownloadRecord: Codable, Identifiable {
     let mediaType: String?
     let season: Int?
     let episode: Int?
+    let seriesId: String?
+    let seriesTitle: String?
+    let poster: String?
+    let year: Int?
+    let groupId: String?
     let createdAt: UInt64
 
     enum CodingKeys: String, CodingKey {
@@ -1140,6 +1147,10 @@ struct DownloadRecord: Codable, Identifiable {
         case totalBytes = "total_bytes"
         case imdbId = "imdb_id"
         case mediaType = "media_type"
+        case seriesId = "series_id"
+        case seriesTitle = "series_title"
+        case poster, year
+        case groupId = "group_id"
         case createdAt = "created_at"
     }
 }

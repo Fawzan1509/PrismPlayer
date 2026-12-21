@@ -831,6 +831,8 @@ struct DetailsView: View {
                                     .buttonStyle(.plain)
                                 }
 
+                                HeroDownloadButton(appState: appState, details: details)
+
                                 Button {
                                     appState.toggleMyList(details)
                                 } label: {
@@ -884,6 +886,11 @@ struct DetailsView: View {
                                     .font(.system(size: 20, weight: .bold))
                                     .foregroundStyle(AIOTheme.textPrimary)
                                 Spacer()
+                                SeasonDownloadButton(
+                                    appState: appState,
+                                    details: details,
+                                    season: appState.selectedSeason
+                                )
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 6) {
                                         ForEach(details.seasons, id: \.self) { season in
@@ -902,59 +909,64 @@ struct DetailsView: View {
                             VStack(spacing: 8) {
                                 ForEach(seasonEps) { ep in
                                     let active = appState.selectedEpisode?.id == ep.id
-                                    Button {
-                                        appState.selectEpisode(ep)
-                                    } label: {
-                                        HStack(spacing: 16) {
-                                            Text("\(ep.episode)")
-                                                .font(.system(size: 18, weight: .bold, design: .rounded))
-                                                .foregroundStyle(active ? AIOTheme.accent : AIOTheme.textTertiary)
-                                                .frame(width: 28, alignment: .center)
+                                    HStack(spacing: 12) {
+                                        Button {
+                                            appState.selectEpisode(ep)
+                                        } label: {
+                                            HStack(spacing: 16) {
+                                                Text("\(ep.episode)")
+                                                    .font(.system(size: 18, weight: .bold, design: .rounded))
+                                                    .foregroundStyle(active ? AIOTheme.accent : AIOTheme.textTertiary)
+                                                    .frame(width: 28, alignment: .center)
 
-                                            ZStack {
-                                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                                    .fill(AIOTheme.elevated)
-                                                    .frame(width: 120, height: 68)
-                                                if let thumb = ep.thumbnail, let url = URL(string: thumb) {
-                                                    DownsampledImage(url: url, maxPointDimension: 120) {
-                                                        AIOTheme.elevated
+                                                ZStack {
+                                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                        .fill(AIOTheme.elevated)
+                                                        .frame(width: 120, height: 68)
+                                                    if let thumb = ep.thumbnail, let url = URL(string: thumb) {
+                                                        DownsampledImage(url: url, maxPointDimension: 120) {
+                                                            AIOTheme.elevated
+                                                        }
+                                                        .frame(width: 120, height: 68)
+                                                        .clipped()
+                                                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                                                     }
-                                                    .frame(width: 120, height: 68)
-                                                    .clipped()
-                                                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                                    Circle()
+                                                        .fill(Color.black.opacity(0.55))
+                                                        .frame(width: 30, height: 30)
+                                                        .overlay(
+                                                            Image(systemName: "play.fill")
+                                                                .font(.system(size: 11, weight: .bold))
+                                                                .foregroundStyle(.white)
+                                                        )
                                                 }
-                                                Circle()
-                                                    .fill(Color.black.opacity(0.55))
-                                                    .frame(width: 30, height: 30)
-                                                    .overlay(
-                                                        Image(systemName: "play.fill")
-                                                            .font(.system(size: 11, weight: .bold))
-                                                            .foregroundStyle(.white)
-                                                    )
-                                            }
 
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(ep.title)
-                                                    .font(.system(size: 14, weight: .semibold))
-                                                    .foregroundStyle(.white)
-                                                    .lineLimit(1)
-                                                if let ov = ep.overview, !ov.isEmpty {
-                                                    Text(ov)
-                                                        .font(.system(size: 12))
-                                                        .foregroundStyle(AIOTheme.textSecondary)
-                                                        .lineLimit(2)
+                                                VStack(alignment: .leading, spacing: 4) {
+                                                    Text(ep.title)
+                                                        .font(.system(size: 14, weight: .semibold))
+                                                        .foregroundStyle(.white)
+                                                        .lineLimit(1)
+                                                    if let ov = ep.overview, !ov.isEmpty {
+                                                        Text(ov)
+                                                            .font(.system(size: 12))
+                                                            .foregroundStyle(AIOTheme.textSecondary)
+                                                            .lineLimit(2)
+                                                    }
                                                 }
+                                                Spacer()
                                             }
-                                            Spacer()
+                                            .contentShape(Rectangle())
                                         }
-                                        .padding(12)
-                                        .background(active ? AIOTheme.hover : AIOTheme.card, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                .stroke(active ? AIOTheme.accent : AIOTheme.border, lineWidth: active ? 1.5 : 1)
-                                        )
+                                        .buttonStyle(.plain)
+
+                                        EpisodeDownloadButton(appState: appState, details: details, episode: ep)
                                     }
-                                    .buttonStyle(.plain)
+                                    .padding(12)
+                                    .background(active ? AIOTheme.hover : AIOTheme.card, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .stroke(active ? AIOTheme.accent : AIOTheme.border, lineWidth: active ? 1.5 : 1)
+                                    )
                                 }
                             }
                         }
@@ -1037,18 +1049,11 @@ struct DetailsView: View {
                                             appState.playStreamCandidate(stream)
                                         },
                                         onDownload: {
-                                            if let url = stream.url {
-                                                appState.enqueueDownload(
-                                                    title: "\(details.name) \(stream.quality)",
-                                                    url: url,
-                                                    headers: stream.headers,
-                                                    mode: stream.isHls ? "hls" : "direct",
-                                                    imdbId: details.id,
-                                                    mediaType: details.type,
-                                                    season: appState.selectedEpisode?.season,
-                                                    episode: appState.selectedEpisode?.episode
-                                                )
-                                            }
+                                            appState.downloadStream(
+                                                stream,
+                                                details: details,
+                                                episode: details.type == "series" ? appState.selectedEpisode : nil
+                                            )
                                         }
                                     )
                                 }
@@ -1105,7 +1110,13 @@ struct DetailsView: View {
                                                     onPlay: {
                                                         appState.playStreamCandidate(item.stream)
                                                     },
-                                                    onDownload: {}
+                                                    onDownload: {
+                                                        appState.downloadStream(
+                                                            item.stream,
+                                                            details: details,
+                                                            episode: details.type == "series" ? appState.selectedEpisode : nil
+                                                        )
+                                                    }
                                                 )
                                             }
                                             .opacity(0.86)
@@ -1122,5 +1133,311 @@ struct DetailsView: View {
             }
         }
         .ignoresSafeArea(edges: .top)
+        .sheet(isPresented: $appState.isShowingDownloadPicker) {
+            DownloadStreamPickerSheet(appState: appState, details: details)
+        }
+    }
+}
+
+private struct DownloadStreamPickerSheet: View {
+    @ObservedObject var appState: AppState
+    let details: MediaDetails
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Choose a stream to download")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(AIOTheme.textPrimary)
+                    Text(details.name)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(AIOTheme.textSecondary)
+                }
+                Spacer()
+                Button("Cancel") { appState.isShowingDownloadPicker = false }
+                    .buttonStyle(.bordered)
+            }
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    ForEach(appState.downloadPickerStreams) { stream in
+                        StreamFormatterRow(
+                            stream: stream,
+                            formatting: appState.formatting,
+                            isHovered: appState.hoveredStreamId == stream.id,
+                            onHover: { hovering in
+                                appState.hoveredStreamId = hovering ? stream.id : nil
+                            },
+                            onPlay: {
+                                appState.downloadPickedStream(stream, details: details)
+                            },
+                            onDownload: {
+                                appState.downloadPickedStream(stream, details: details)
+                            }
+                        )
+                    }
+                }
+            }
+            .frame(minHeight: 260, maxHeight: 420)
+        }
+        .padding(20)
+        .frame(width: 640)
+        .background(AIOTheme.background)
+    }
+}
+
+private struct HeroDownloadButton: View {
+    @ObservedObject var appState: AppState
+    let details: MediaDetails
+
+    var body: some View {
+        if details.type == "series" {
+            seriesMenu
+        } else {
+            movieButton
+        }
+    }
+
+    private var seriesMenu: some View {
+        Menu {
+            Button {
+                appState.downloadSeason(appState.selectedSeason, details: details)
+            } label: {
+                Label("Download Season \(appState.selectedSeason)", systemImage: "arrow.down.circle")
+            }
+            Button {
+                appState.downloadSeries(details)
+            } label: {
+                Label("Download All Seasons", systemImage: "arrow.down.to.line")
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.down.circle").font(.system(size: 13, weight: .bold))
+                Text("Download Series").font(.system(size: 14, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
+            .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.32), lineWidth: 1))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Download a season or all seasons")
+    }
+
+    @ViewBuilder
+    private var movieButton: some View {
+        let dl = appState.latestDownload(imdbId: details.id)
+        if let dl, dl.status == "completed" {
+            Button {
+                appState.playLocalDownload(dl)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(AIOTheme.matchGreen)
+                    Text("Downloaded").font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.3), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Play downloaded movie from disk")
+        } else if let dl, dl.status == "downloading" {
+            Button {
+                appState.selectedTab = .downloads
+            } label: {
+                HStack(spacing: 6) {
+                    ZStack {
+                        Circle()
+                            .stroke(Color.white.opacity(0.25), lineWidth: 2.5)
+                            .frame(width: 16, height: 16)
+                        Circle()
+                            .trim(from: 0, to: max(0.02, min(dl.progress, 1.0)))
+                            .stroke(AIOTheme.matchGreen, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .frame(width: 16, height: 16)
+                    }
+                    Text("\(Int((dl.progress * 100).rounded()))%")
+                        .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.3), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Downloading — open Downloads")
+        } else if let dl, dl.status == "queued" {
+            Button {
+                appState.selectedTab = .downloads
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock").font(.system(size: 12, weight: .bold))
+                    Text("Queued").font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.3), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Queued — open Downloads")
+        } else if let dl, dl.status == "paused" {
+            Button {
+                appState.resumeDownload(dl.id)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "play.fill").font(.system(size: 12, weight: .bold))
+                    Text("Resume Download").font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.32), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+        } else {
+            Button {
+                appState.downloadSelected(details: details)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle").font(.system(size: 13, weight: .bold))
+                    Text(dl?.status == "failed" ? "Retry Download" : "Download")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.32), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Download movie")
+        }
+    }
+}
+
+private struct SeasonDownloadButton: View {
+    @ObservedObject var appState: AppState
+    let details: MediaDetails
+    let season: Int
+
+    var body: some View {
+        if let progress = appState.downloadBatchProgress {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(progress)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(AIOTheme.textSecondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .aioCard(cornerRadius: 6)
+            .help("Preparing season downloads")
+        } else {
+            Button {
+                appState.downloadSeason(season, details: details)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.down.circle").font(.system(size: 11, weight: .semibold))
+                    Text("Download S\(season)").font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(AIOTheme.textSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .aioCard(cornerRadius: 6)
+            }
+            .buttonStyle(.plain)
+            .help("Download every episode in Season \(season)")
+        }
+    }
+}
+
+private struct EpisodeDownloadButton: View {
+    @ObservedObject var appState: AppState
+    let details: MediaDetails
+    let episode: EpisodeInfo
+
+    var body: some View {
+        let dl = appState.latestDownload(
+            imdbId: details.id,
+            season: episode.season,
+            episode: episode.episode
+        )
+        Group {
+            if let dl {
+                if dl.status == "completed" {
+                    Button {
+                        if let local = appState.findLocalDownload(
+                            imdbId: details.id,
+                            season: episode.season,
+                            episode: episode.episode
+                        ) {
+                            appState.playLocalDownload(local)
+                        }
+                    } label: {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(AIOTheme.matchGreen)
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Play downloaded episode")
+                } else if dl.status == "downloading" || dl.status == "queued" {
+                    VStack(spacing: 3) {
+                        ProgressView(value: dl.status == "queued" ? 0 : max(0.02, min(dl.progress, 1.0)))
+                            .progressViewStyle(.linear)
+                            .frame(width: 44)
+                        Text(dl.status == "queued" ? "Queued" : "\(Int((dl.progress * 100).rounded()))%")
+                            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(AIOTheme.textTertiary)
+                    }
+                    .frame(width: 52)
+                    .help(dl.status == "queued" ? "Queued for download" : "Downloading episode")
+                } else if dl.status == "paused" {
+                    Button {
+                        appState.resumeDownload(dl.id)
+                    } label: {
+                        icon("play.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .help("Resume episode download")
+                } else {
+                    Button {
+                        appState.downloadEpisode(episode, details: details)
+                    } label: {
+                        icon("arrow.down.to.line")
+                    }
+                    .buttonStyle(.plain)
+                    .help("Retry episode download")
+                }
+            } else {
+                Button {
+                    appState.downloadEpisode(episode, details: details)
+                } label: {
+                    icon("arrow.down.to.line")
+                }
+                .buttonStyle(.plain)
+                .help("Download episode")
+            }
+        }
+    }
+
+    private func icon(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(AIOTheme.textSecondary)
+            .frame(width: 30, height: 30)
+            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(AIOTheme.border, lineWidth: 1))
     }
 }

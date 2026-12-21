@@ -41,6 +41,7 @@ PrismPlayer pairs a native **SwiftUI** frontend with a local **Rust** remuxing p
   - **Debrid or P2P (Optional):** Add your Real-Debrid / AllDebrid / Premiumize / Debrid-Link / TorBox key in **Settings → Debrid & Servers**, or use the bundled `TorrServer` P2P sidecar (RAM-only, `UseDisk: false`) for `magnet:` links.
   - **Quick Open:** Press `⌘K` anytime to paste a stream URL, `magnet:` link, or jump straight into search.
 - **Match your MacBook automatically:** Open **Settings → Playback** and leave **Hardware Profile** set to **Auto-Detect**. PrismPlayer adapts to your Apple Silicon chip and active display—automatically hiding incompatible streams (like AV1 on M1/M2 or HDR on SDR monitors) while keeping a one-click footer toggle to reveal hidden streams anytime.
+- **Settings tabs:** **Sources**, **Debrid & Servers**, **Playback**, **Formatting**, and **Sync & Home**.
 - **Press Play:** Pick a movie or episode, choose a stream, and press `I` anytime to inspect live codec/HDR info, display Hz/EDR headroom, real upstream speed, buffer health, and RAM ring usage in **Stats for Nerds**.
 
 ---
@@ -61,7 +62,7 @@ PrismPlayer pairs a native **SwiftUI** frontend with a local **Rust** remuxing p
 - **Playback Polish:** Automatic stream failover (**Try Next Stream**), Night Mode / Dialogue Boost (audio-only DRC preserving `-c:v copy` and HDR/DV), aspect scaling (`Fit` / `Fill` / `Zoom` / `16:9` / `21:9`), Match Display Refresh Rate (`DisplayRefreshRateManager.swift`), IntroDB/TheIntroDB skip pills (+ auto-skip and offline MKV chapter fallback), in-player Episode Drawer & Up Next countdown, styled Subtitle & Sync drawer (`± ms` offset, font size, opacity, italics/bold/top-alignment, embedded + addon + external `.srt`/`.vtt`/`.ass`), PiP / floating Mini Player, and macOS Media Keys / Control Center (`MPNowPlayingInfoCenter`).
 
 ### Sources, Sync, Live TV & Downloads
-- **Addons, Plugins & Discovery:** Stremio `manifest.json` addons, sandboxed `rquickjs` JS plugin repos (`16 MB` cap, strict timeout, SSRF-guarded including redirect validation), optional Cloudflare/Quad9 DoH fallback, TMDB + Cinemeta catalogs (Movies, Series, Anime), Up Next newly aired calendar, My List, Continue Watching, Smart Auto-Play track rules, and optional parental filter.
+- **Addons, Plugins & Discovery:** Stremio `manifest.json` addons, sandboxed `rquickjs` JS plugin repos (`96 MB` memory cap, `20 s` overall timeout, `10 s` default per-fetch timeout, SSRF-guarded including redirect validation), optional Cloudflare/Quad9 DoH fallback, TMDB + Cinemeta catalogs (Movies, Series, Anime), Up Next as the **New Episodes** Home shelf with unwatched-episode badges, My List, Continue Watching, Smart Auto-Play track rules (preferred audio language, quality priority, default subtitle mode, and original-audio subtitles), and optional parental filter.
 - **Sync, IPTV & Offline Downloads:** Keychain-backed Trakt & AniList two-way sync (`>= 90%` scrobble threshold + offline retry queue), drag-and-drop local files, `magnet:` (confirmation prompt) / `prismplayer://` URL schemes, M3U/M3U8 **Live TV** tab, and resumable direct HTTP / HLS / `.m4v` offline downloads with sidecar subtitle bundling, storage readout, and offline **Play Downloaded** override.
 
 ---
@@ -143,9 +144,9 @@ PrismPlayer/
 │       ├── store.rs              # Atomic JSON state store & settings validation
 │       ├── stremio.rs            # Stremio addons, Cinemeta & subtitle fetch
 │       ├── sync.rs               # Trakt & AniList two-way sync + retry queue
-│       ├── tests.rs              # Unit & live integration tests (74 passing)
+│       ├── tests.rs              # Unit & live integration tests (78 passing)
 │       ├── tmdb.rs               # Optional TMDB v3 catalogs & metadata
-│       ├── up_next.rs            # Air-date parsing & Up Next shelf
+│       ├── up_next.rs            # Air-date parsing & Up Next New Episodes shelf
 │       ├── upstream_meter.rs     # Atomic real upstream byte-rate meter
 │       ├── vysetv_helpers.js     # JS plugin runtime helpers
 │       ├── vysetv_vega.js        # Vega/VyseTV plugin compatibility bridge
@@ -206,7 +207,7 @@ brew install ffmpeg
 # Optional: enables live DV Profile 7 -> Profile 8.1 conversion
 brew install dovi_tool
 
-# 1. Verify & test the Rust backend (74 tests)
+# 1. Verify & test the Rust backend (78 tests)
 cargo check --offline --manifest-path proxy/Cargo.toml
 cargo clippy --offline --all-targets -- -D warnings --manifest-path proxy/Cargo.toml
 cargo test --offline --manifest-path proxy/Cargo.toml -- --test-threads=1
@@ -271,6 +272,7 @@ No. User data lives strictly in your Mac's user profile (`~/Library/Application 
 - **Zero-Copy Video Codecs:** Only `hevc`, `h264`, and `av1` are accepted for zero-copy fMP4 HLS remuxing; other codecs fall back to hardware `hevc_videotoolbox` encoding.
 - **Bitmap Subtitles (PGS / VobSub):** `AVPlayer` HLS text overlays do not render image-based Blu-ray/DVD subtitles directly; PrismPlayer detects PGS/VobSub-only tracks and suggests external text subtitle addons.
 - **Storage:** Uses atomic JSON persistence (with `.corrupt` backup recovery) rather than SQLite to avoid C dependencies.
+- **Simkl Sync (Planned):** Only Trakt and AniList two-way sync are implemented today. Simkl sync is on the roadmap and is not yet available.
 
 ---
 

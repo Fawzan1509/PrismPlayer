@@ -91,7 +91,8 @@ final class ProxyClient {
         dvP7Convert: Bool = false,
         audioFallback: String? = nil,
         nightMode: Bool? = nil,
-        audioOffsetMs: Int? = nil
+        audioOffsetMs: Int? = nil,
+        preferredAudioLang: String? = nil
     ) async throws -> SessionResponse {
         let body = CreateSessionRequest(
             url: streamURL,
@@ -101,7 +102,8 @@ final class ProxyClient {
             dvP7Convert: dvP7Convert,
             audioFallback: audioFallback,
             nightMode: nightMode,
-            audioOffsetMs: audioOffsetMs
+            audioOffsetMs: audioOffsetMs,
+            preferredAudioLang: preferredAudioLang
         )
         return try await sendJSON("session", method: "POST", body: body)
     }
@@ -466,7 +468,12 @@ final class ProxyClient {
         imdbId: String? = nil,
         mediaType: String? = nil,
         season: Int? = nil,
-        episode: Int? = nil
+        episode: Int? = nil,
+        seriesId: String? = nil,
+        seriesTitle: String? = nil,
+        poster: String? = nil,
+        year: Int? = nil,
+        groupId: String? = nil
     ) async throws -> DownloadRecord {
         struct Body: Encodable {
             let title: String
@@ -477,11 +484,30 @@ final class ProxyClient {
             let media_type: String?
             let season: Int?
             let episode: Int?
+            let series_id: String?
+            let series_title: String?
+            let poster: String?
+            let year: Int?
+            let group_id: String?
         }
         return try await sendJSON(
             "downloads",
             method: "POST",
-            body: Body(title: title, url: url, headers: headers, mode: mode, imdb_id: imdbId, media_type: mediaType, season: season, episode: episode)
+            body: Body(
+                title: title,
+                url: url,
+                headers: headers,
+                mode: mode,
+                imdb_id: imdbId,
+                media_type: mediaType,
+                season: season,
+                episode: episode,
+                series_id: seriesId,
+                series_title: seriesTitle,
+                poster: poster,
+                year: year,
+                group_id: groupId
+            )
         )
     }
 

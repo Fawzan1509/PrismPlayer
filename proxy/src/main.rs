@@ -142,6 +142,7 @@ struct CreateSessionBody {
     night_mode: Option<bool>,
     audio_offset_ms: Option<i32>,
     keep_existing: Option<bool>,
+    preferred_audio_lang: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -341,6 +342,16 @@ struct EnqueueDownloadBody {
     media_type: Option<String>,
     season: Option<u32>,
     episode: Option<u32>,
+    #[serde(default)]
+    series_id: Option<String>,
+    #[serde(default)]
+    series_title: Option<String>,
+    #[serde(default)]
+    poster: Option<String>,
+    #[serde(default)]
+    year: Option<u32>,
+    #[serde(default)]
+    group_id: Option<String>,
 }
 fn default_dl_mode() -> String {
     "direct".to_string()
@@ -420,6 +431,7 @@ async fn main() {
     }
     eprintln!("  hls_ingest: {ingest_base_url} (half-close safe)");
 
+    let shutdown_downloads = downloads.clone();
     let state = AppState {
         sessions: sessions.clone(),
         store: store.clone(),
@@ -587,6 +599,7 @@ async fn main() {
             shutdown_signal().await;
             eprintln!("Shutting down: terminating ffmpeg workers, TorrServer, and temp segments...");
             shutdown_torr.stop().await;
+            shutdown_downloads.shutdown().await;
             shutdown_sessions.remove_root_temp_dir().await;
         })
         .await
@@ -717,6 +730,13 @@ async fn create_session_handler(
     })?;
     let default_fallback = state.store.read(|s| s.settings.audio_fallback.clone()).await;
     let default_night = state.store.read(|s| s.settings.night_mode).await;
+    let default_preferred_audio = state
+        .store
+        .read(|s| s.settings.preferred_audio_lang.clone())
+        .await;
+    let preferred_audio_lang = body
+        .preferred_audio_lang
+        .unwrap_or(default_preferred_audio);
     let audio_fallback = body.audio_fallback.unwrap_or(default_fallback);
     let night_mode = body.night_mode.unwrap_or(default_night);
     let audio_idx = body.audio_stream_index.or(query.audio_stream_index);
@@ -736,6 +756,7 @@ async fn create_session_handler(
             night_mode,
             body.audio_offset_ms.unwrap_or(0),
             !keep_existing,
+            &preferred_audio_lang,
         )
         .await?;
     state
@@ -2737,7 +2758,7 @@ async fn enqueue_download_handler(
     State(state): State<AppState>,
     Json(body): Json<EnqueueDownloadBody>,
 ) -> Result<(StatusCode, Json<DownloadRecord>), ApiError> {
-    let rec = state
+    let (rec, created) = state
         .downloads
         .enqueue(
             body.title,
@@ -2749,10 +2770,20 @@ async fn enqueue_download_handler(
                 media_type: body.media_type,
                 season: body.season,
                 episode: body.episode,
+                series_id: body.series_id,
+                series_title: body.series_title,
+                poster: body.poster,
+                year: body.year,
+                group_id: body.group_id,
             },
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(rec)))
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(rec)))
 }
 
 async fn pause_download_handler(
