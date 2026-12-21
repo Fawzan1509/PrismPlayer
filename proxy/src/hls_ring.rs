@@ -75,6 +75,20 @@ pub const MIN_REWIND_SEGMENTS: usize = 2;
 /// Minimum buffered segments ahead of the playhead before RAM pacing or memory
 /// pressure is allowed to pause new ffmpeg PUTs (~36s at 6s segments).
 pub const MIN_FORWARD_SEGMENTS: usize = 6;
+/// Startup preload target: buffered seconds needed for a smooth first frame.
+pub const STARTUP_TARGET_BUFFER_SECONDS: f64 = 12.0;
+
+/// Startup preload percentage: `buffered_seconds / target_seconds`, clamped 0...100.
+pub fn compute_startup_preload_percent(buffered_seconds: f64, target_seconds: f64) -> f64 {
+    if !buffered_seconds.is_finite()
+        || buffered_seconds <= 0.0
+        || !target_seconds.is_finite()
+        || target_seconds <= 0.0
+    {
+        return 0.0;
+    }
+    ((buffered_seconds / target_seconds) * 100.0).clamp(0.0, 100.0)
+}
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct RingStats {
@@ -83,6 +97,8 @@ pub struct RingStats {
     pub total_bytes: usize,
     pub buffer_limit_bytes: usize,
     pub ram_buffered_seconds: f64,
+    pub startup_target_seconds: f64,
+    pub preload_percent: f64,
     pub prebuffer_while_paused: bool,
     pub paused_ahead: bool,
     pub memory_pressure: bool,
@@ -207,12 +223,18 @@ impl HlsRingBuffer {
 
     pub async fn stats(&self) -> RingStats {
         let inner = self.inner.read().await;
+        let buffered_seconds = buffered_seconds_locked(&inner);
         RingStats {
             buffered_segments: inner.segments.len(),
             init_bytes: inner.inits.values().map(|b| b.len()).sum(),
             total_bytes: inner.total_bytes,
             buffer_limit_bytes: inner.config.max_bytes,
-            ram_buffered_seconds: buffered_seconds_locked(&inner),
+            ram_buffered_seconds: buffered_seconds,
+            startup_target_seconds: STARTUP_TARGET_BUFFER_SECONDS,
+            preload_percent: compute_startup_preload_percent(
+                buffered_seconds,
+                STARTUP_TARGET_BUFFER_SECONDS,
+            ),
             prebuffer_while_paused: inner.config.prebuffer_while_paused,
             paused_ahead: inner.pacing_waiters > 0,
             memory_pressure: inner.memory_pressure,

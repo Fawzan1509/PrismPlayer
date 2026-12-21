@@ -111,6 +111,9 @@ final class PlayerViewModel: ObservableObject {
     @Published var nextFailoverCandidate: StreamCandidate?
     @Published var p2pStats: TorrServerStats?
     let p2pTelemetry = P2PTelemetryModel()
+    /// Isolated startup preload progress state (kept out of `@Published` VM fields
+    /// so 8 Hz progress ticks never re-render `PlayerOverlayView` or `AVPlayerView`).
+    let startupProgress = StartupProgressModel()
     let playbackClock = PlaybackClock()
     let metricsTracker = AVMetricsTracker()
     let statsModel = StatsForNerdsModel()
@@ -394,12 +397,21 @@ final class PlayerViewModel: ObservableObject {
             guard let self else { return false }
             return self.isLoading || self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
         }
+        startupProgress.beginConnecting(
+            proxy: proxy,
+            player: player,
+            generation: generation,
+            speedProvider: { [weak self] in
+                guard let self, self.p2pTelemetry.isActiveP2P else { return nil }
+                return self.p2pTelemetry.stats?.downloadSpeedBps
+            }
+        )
 
         if context.isHlsDirect {
             // Public HLS streams (no custom headers) go straight to AVPlayer for zero-overhead
             // native fMP4 / BYTERANGE / Dolby Vision / E-AC-3 Atmos playback.
             // Header-protected HLS streams route through our 127.0.0.1 proxy (which forwards Range/206).
-            statusMessage = "Connecting HLS stream…";
+            statusMessage = nil
             let targetURL: URL?
             if context.headers.isEmpty {
                 targetURL = URL(string: rawURL)
@@ -409,10 +421,12 @@ final class PlayerViewModel: ObservableObject {
             guard let finalURL = targetURL else {
                 isLoading = false
                 statusMessage = nil
+                startupProgress.cancelIfCurrent(generation: generation)
                 errorMessage = "Invalid HLS URL."
                 return
             }
             guard isPlaybackStillWanted(generation: generation) else { return }
+            startupProgress.beginDirectHLS(generation: generation)
             session = nil
             seekOffsetSeconds = 0
             duration = 0
@@ -424,11 +438,12 @@ final class PlayerViewModel: ObservableObject {
             } else {
                 statusMessage = nil
                 isLoading = false
+                startupProgress.cancelIfCurrent(generation: generation)
             }
             return
         }
 
-        statusMessage = "Probing stream…"
+        statusMessage = nil
         playbackTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -437,6 +452,7 @@ final class PlayerViewModel: ObservableObject {
                     if generation == self.launchGate.currentGeneration {
                         self.isLoading = false
                         self.statusMessage = nil
+                        self.startupProgress.cancelIfCurrent(generation: generation)
                     }
                     return
                 }
@@ -447,7 +463,6 @@ final class PlayerViewModel: ObservableObject {
                     )
                 }
 
-                self.statusMessage = "Starting fMP4 HLS remux…"
                 let newSession = try await self.proxy.createSession(
                     streamURL: rawURL,
                     headers: context.headers,
@@ -463,15 +478,18 @@ final class PlayerViewModel: ObservableObject {
                     if generation == self.launchGate.currentGeneration {
                         self.isLoading = false
                         self.statusMessage = nil
+                        self.startupProgress.cancelIfCurrent(generation: generation)
                     }
                     return
                 }
+                self.startupProgress.attachSession(newSession.sessionId, generation: generation)
                 guard self.applySession(newSession, autoPlay: true, generation: generation) else {
                     if self.session?.sessionId == newSession.sessionId { self.session = nil }
                     await self.proxy.deleteSession(sessionId: newSession.sessionId)
                     if generation == self.launchGate.currentGeneration {
                         self.isLoading = false
                         self.statusMessage = nil
+                        self.startupProgress.cancelIfCurrent(generation: generation)
                     }
                     return
                 }
@@ -483,6 +501,7 @@ final class PlayerViewModel: ObservableObject {
                 guard generation == self.launchGate.currentGeneration else { return }
                 self.isLoading = false
                 self.statusMessage = nil
+                self.startupProgress.cancelIfCurrent(generation: generation)
                 self.handleStreamFailure(error.localizedDescription)
             }
         }
@@ -579,6 +598,7 @@ final class PlayerViewModel: ObservableObject {
     }
 
     private func handleStreamFailure(_ message: String) {
+        startupProgress.cancelAll()
         let next = context.fallbackCandidates.first { cand in
             guard let u = cand.url, !u.isEmpty else { return false }
             return !attemptedFallbackURLs.contains(u)
@@ -1289,6 +1309,7 @@ final class PlayerViewModel: ObservableObject {
     func stopAndClear() {
         // Invalidate first so no in-flight probe/session/AVPlayerItem prep can attach audio.
         cancelPendingPlaybackLaunch()
+        startupProgress.cancelAll()
         isLoading = false
         isSeeking = false
         sendScrobble(action: "stop")
@@ -1517,6 +1538,7 @@ final class PlayerViewModel: ObservableObject {
 
     func shutdownSync() {
         cancelPendingPlaybackLaunch()
+        startupProgress.cancelAll()
         cancelStallDebounce()
         recoveryTask?.cancel()
         recoveryTask = nil
@@ -1782,11 +1804,13 @@ final class PlayerViewModel: ObservableObject {
         guard isPlaybackStillWanted(generation: generation) else { return }
         NSLog("[AVPlayer] failure: %@", detail)
         guard let currentSession = session, currentSession.playbackMode != "direct" else {
+            startupProgress.cancelAll()
             errorMessage = detail
             return
         }
         if recoveryRetriesUsed >= 2 {
             abandonSession(sessionId: currentSession.sessionId)
+            startupProgress.cancelAll()
             errorMessage = detail
             return
         }
@@ -1990,6 +2014,7 @@ final class PlayerViewModel: ObservableObject {
                 } else {
                     self.cancelStallDebounce()
                     if playing {
+                        self.startupProgress.finishIfCurrent(generation: self.launchGate.currentGeneration)
                         if self.healthyPlayingSince == nil { self.healthyPlayingSince = Date() }
                         if let since = self.healthyPlayingSince,
                            Date().timeIntervalSince(since) >= 120,

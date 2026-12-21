@@ -98,6 +98,7 @@ pub struct RingBufferStatsSnapshot {
     pub buffer_ram_bytes: usize,
     pub buffer_ram_limit_bytes: usize,
     pub ram_buffered_seconds: f64,
+    pub preload_percent: f64,
     pub remux_pacing_state: String, // "active" | "paused_ahead" | "complete"
     pub avplayer_segment_index: u64,
     pub ffmpeg_latest_segment_index: Option<u64>,
@@ -213,6 +214,10 @@ pub struct SessionHealthResponse {
     pub playback_mode: String,
     pub seek_offset_seconds: f64,
     pub ring_stats: Option<RingStats>,
+    /// 0...100 startup preload progress from the active RAM ring (None for direct play).
+    pub preload_percent: Option<f64>,
+    /// Live upstream byte-meter speed in bytes/sec when available.
+    pub upstream_speed_bps: Option<f64>,
 }
 
 /// Classifies a non-zero ffmpeg exit into a clear reconnect reason using the exit

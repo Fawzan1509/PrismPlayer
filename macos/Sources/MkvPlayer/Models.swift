@@ -51,6 +51,9 @@ struct RingStats: Decodable {
     let bufferedSegments: Int
     let initBytes: Int
     let totalBytes: Int
+    let ramBufferedSeconds: Double?
+    let startupTargetSeconds: Double?
+    let preloadPercent: Double?
     let highestRequestedSeg: Int
     let highestCommittedSeg: Int?
     let pacingPauses: Int
@@ -62,6 +65,9 @@ struct RingStats: Decodable {
         case bufferedSegments = "buffered_segments"
         case initBytes = "init_bytes"
         case totalBytes = "total_bytes"
+        case ramBufferedSeconds = "ram_buffered_seconds"
+        case startupTargetSeconds = "startup_target_seconds"
+        case preloadPercent = "preload_percent"
         case highestRequestedSeg = "highest_requested_seg"
         case highestCommittedSeg = "highest_committed_seg"
         case pacingPauses = "pacing_pauses"
@@ -118,6 +124,8 @@ struct SessionHealthResponse: Decodable {
     let playbackMode: String
     let seekOffsetSeconds: Double
     let ringStats: RingStats?
+    let preloadPercent: Double?
+    let upstreamSpeedBps: Double?
 
     enum CodingKeys: String, CodingKey {
         case alive, error
@@ -125,6 +133,8 @@ struct SessionHealthResponse: Decodable {
         case playbackMode = "playback_mode"
         case seekOffsetSeconds = "seek_offset_seconds"
         case ringStats = "ring_stats"
+        case preloadPercent = "preload_percent"
+        case upstreamSpeedBps = "upstream_speed_bps"
     }
 }
 

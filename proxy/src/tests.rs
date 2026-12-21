@@ -4649,3 +4649,58 @@ async fn test_hls_proxy_retries_transient_503_and_preserves_range() {
 
     srv.abort();
 }
+
+#[test]
+fn test_startup_preload_percent_helper() {
+    use crate::hls_ring::{compute_startup_preload_percent, STARTUP_TARGET_BUFFER_SECONDS};
+    assert_eq!(
+        compute_startup_preload_percent(0.0, STARTUP_TARGET_BUFFER_SECONDS),
+        0.0
+    );
+    assert!(
+        (compute_startup_preload_percent(6.0, STARTUP_TARGET_BUFFER_SECONDS) - 50.0).abs() < 0.001
+    );
+    assert_eq!(
+        compute_startup_preload_percent(30.0, STARTUP_TARGET_BUFFER_SECONDS),
+        100.0
+    );
+    assert_eq!(compute_startup_preload_percent(-5.0, 12.0), 0.0);
+    assert_eq!(compute_startup_preload_percent(f64::NAN, 12.0), 0.0);
+    assert_eq!(compute_startup_preload_percent(5.0, 0.0), 0.0);
+}
+
+#[tokio::test]
+async fn test_hls_ring_startup_preload_percent_stats() {
+    use axum::body::Bytes;
+    use crate::hls_ring::{HlsRingBuffer, RingConfig, STARTUP_TARGET_BUFFER_SECONDS};
+
+    let ring = HlsRingBuffer::new(RingConfig::default());
+    let empty = ring.stats().await;
+    assert_eq!(empty.preload_percent, 0.0);
+    assert_eq!(empty.startup_target_seconds, STARTUP_TARGET_BUFFER_SECONDS);
+
+    assert!(ring.commit_file("init.mp4", Bytes::from_static(b"INIT")).await);
+    assert!(ring
+        .commit_file(
+            "playlist.m3u8",
+            Bytes::from("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg_00000.m4s\n")
+        )
+        .await);
+    assert!(ring.commit_file("seg_00000.m4s", Bytes::from(vec![1u8; 16])).await);
+    let half = ring.stats().await;
+    assert!(
+        (half.preload_percent - 50.0).abs() < 0.001,
+        "6s of 12s target must be 50%, got {}",
+        half.preload_percent
+    );
+
+    assert!(ring
+        .commit_file(
+            "playlist.m3u8",
+            Bytes::from("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg_00000.m4s\n#EXTINF:6.0,\nseg_00001.m4s\n")
+        )
+        .await);
+    assert!(ring.commit_file("seg_00001.m4s", Bytes::from(vec![1u8; 16])).await);
+    assert_eq!(ring.stats().await.preload_percent, 100.0);
+}
+

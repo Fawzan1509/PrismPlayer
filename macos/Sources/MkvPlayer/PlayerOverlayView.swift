@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 
 struct PlayerOverlayView: View {
@@ -170,40 +171,20 @@ struct PlayerOverlayView: View {
             }
 
             // In-player Episode Drawer
-            if vm.showEpisodeDrawer && !vm.context.allEpisodes.isEmpty {
-                HStack {
-                    Spacer()
-                    episodeDrawer
-                        .transition(.move(edge: .trailing))
-                }
+            PlayerDrawerHost(isPresented: vm.showEpisodeDrawer && !vm.context.allEpisodes.isEmpty) {
+                episodeDrawer
             }
 
             // In-player Subtitle Settings & Picker Drawer (toggleable via S key)
-            if vm.showSubtitleSheet {
-                HStack {
-                    Spacer()
-                    subtitleDrawer
-                        .transition(.move(edge: .trailing))
-                }
+            PlayerDrawerHost(isPresented: vm.showSubtitleSheet) {
+                subtitleDrawer
             }
 
-            // Loading / seeking pill (+ live P2P telemetry when streaming from TorrServer)
-            if let status = vm.statusMessage {
-                VStack(spacing: 8) {
-                    HStack(spacing: 10) {
-                        ProgressView().controlSize(.small).tint(AIOTheme.accentBright)
-                        Text(status)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(AIOTheme.borderStrong, lineWidth: 1))
+            // Clean centered startup preload HUD (isolated leaf: never invalidates AVPlayerView)
+            StartupProgressView(model: vm.startupProgress)
 
-                    P2PBufferingPill(model: vm.p2pTelemetry)
-                }
-            }
+            // Minimal status toast for seeks / audio changes (no spinner, no jargon)
+            PlaybackStatusToast(text: vm.statusMessage, hidden: vm.isLoading)
 
             // Isolated Stats for Nerds overlay (toggled with `I` hotkey / HUD icon / right-click)
             if vm.showStatsForNerds {
@@ -243,12 +224,8 @@ struct PlayerOverlayView: View {
             }
 
             // Slide-over Streams fallback drawer
-            if vm.showStreamsDrawer && !vm.context.fallbackCandidates.isEmpty {
-                HStack {
-                    Spacer()
-                    streamsDrawer
-                        .transition(.move(edge: .trailing))
-                }
+            PlayerDrawerHost(isPresented: vm.showStreamsDrawer && !vm.context.fallbackCandidates.isEmpty) {
+                streamsDrawer
             }
 
             // Error / Failover banner
@@ -900,3 +877,296 @@ private struct PlaybackScrubberBar: View {
         }
     }
 }
+
+/// Isolated startup preload model. Polls only while startup is active, updates only
+/// its own `@Published` fields, and cancels immediately on first frame, navigation
+/// back, or a new launch. It never writes into `PlayerViewModel` published state,
+/// so progress ticks cannot re-render `PlayerOverlayView` or `AVPlayerView`.
+@MainActor
+final class StartupProgressModel: ObservableObject {
+    @Published private(set) var percent: Int = 0
+    @Published private(set) var detail: String = "Connecting"
+    @Published private(set) var speedText: String?
+    @Published private(set) var isActive: Bool = false
+
+    private enum Mode {
+        case idle
+        case connecting
+        case remux(String)
+        case hlsDirect
+    }
+
+    private var mode: Mode = .idle
+    private var generation: Int = -1
+    private var startedAt = Date()
+    private var pollTask: Task<Void, Never>?
+    private var proxy: ProxyClient?
+    private weak var player: AVPlayer?
+    private var speedProvider: (() -> Double?)?
+    private var upstreamSpeedBps: Double = 0
+    private var hasOfficialProgress = false
+    private let targetSeconds: Double = 12.0
+
+    func beginConnecting(
+        proxy: ProxyClient,
+        player: AVPlayer,
+        generation: Int,
+        speedProvider: @escaping () -> Double?
+    ) {
+        pollTask?.cancel()
+        pollTask = nil
+        self.proxy = proxy
+        self.player = player
+        self.generation = generation
+        self.speedProvider = speedProvider
+        self.startedAt = Date()
+        self.upstreamSpeedBps = 0
+        self.hasOfficialProgress = false
+        self.mode = .connecting
+        self.percent = 0
+        setDetail("Connecting")
+        setSpeed(nil)
+        self.isActive = true
+        startPolling(generation: generation)
+    }
+
+    func beginDirectHLS(generation: Int) {
+        guard isActive, self.generation == generation else { return }
+        mode = .hlsDirect
+        hasOfficialProgress = false
+        setDetail("Buffering")
+    }
+
+    func attachSession(_ sessionId: String, generation: Int) {
+        guard isActive, self.generation == generation else { return }
+        mode = .remux(sessionId)
+        hasOfficialProgress = false
+        setDetail("Buffering")
+    }
+
+    /// Called when the first frame starts playing: stop polling immediately and fade out.
+    func finishIfCurrent(generation: Int) {
+        guard self.generation == generation, isActive else { return }
+        pollTask?.cancel()
+        pollTask = nil
+        percent = 100
+        isActive = false
+        mode = .idle
+        setSpeed(nil)
+    }
+
+    func cancelIfCurrent(generation: Int) {
+        guard self.generation == generation else { return }
+        cancelAll()
+    }
+
+    func cancelAll() {
+        pollTask?.cancel()
+        pollTask = nil
+        generation = -1
+        mode = .idle
+        isActive = false
+        percent = 0
+        hasOfficialProgress = false
+        upstreamSpeedBps = 0
+        setDetail("Connecting")
+        setSpeed(nil)
+        proxy = nil
+        speedProvider = nil
+    }
+
+    private func startPolling(generation: Int) {
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.tick(expectedGeneration: generation)
+                if Task.isCancelled { return }
+                try? await Task.sleep(nanoseconds: 120_000_000)
+            }
+        }
+    }
+
+    private func tick(expectedGeneration: Int) async {
+        guard isActive, generation == expectedGeneration else { return }
+        let elapsed = Date().timeIntervalSince(startedAt)
+        // Smooth 0...85% fallback while probing/POSTing or before segments arrive.
+        let fallback = min(85.0, 99.0 * (1.0 - exp(-elapsed / 14.0)))
+        var realPercent: Double?
+
+        switch mode {
+        case .idle:
+            return
+        case .connecting:
+            setDetail("Connecting")
+        case .remux(let sessionId):
+            setDetail("Buffering")
+            if let proxy, let health = await proxy.fetchSessionHealth(sessionId: sessionId) {
+                guard !Task.isCancelled, isActive, generation == expectedGeneration else { return }
+                if let p = health.preloadPercent ?? health.ringStats?.preloadPercent {
+                    realPercent = p
+                }
+                if let up = health.upstreamSpeedBps, up.isFinite, up > 0 {
+                    upstreamSpeedBps = up
+                }
+            }
+        case .hlsDirect:
+            setDetail("Buffering")
+            if let item = player?.currentItem {
+                let now = item.currentTime().seconds
+                let current = now.isFinite ? max(0, now) : 0
+                var ahead = 0.0
+                for val in item.loadedTimeRanges {
+                    let range = val.timeRangeValue
+                    let start = range.start.seconds
+                    let end = start + range.duration.seconds
+                    if start.isFinite && end.isFinite && current >= start - 0.5 && current <= end {
+                        ahead = max(ahead, end - current)
+                    }
+                }
+                if ahead > 0 {
+                    realPercent = min(100.0, (ahead / targetSeconds) * 100.0)
+                }
+            }
+        }
+        guard !Task.isCancelled, isActive, generation == expectedGeneration else { return }
+
+        var desired = Double(percent)
+        if let realPercent {
+            hasOfficialProgress = true
+            desired = max(desired, min(100.0, max(0.0, realPercent)))
+        } else if !hasOfficialProgress {
+            desired = max(desired, fallback)
+        }
+        // Smoothly approach upward targets so the number never jumps abruptly.
+        let current = Double(percent)
+        let stepped = desired > current
+            ? min(desired, current + max(1.0, (desired - current) * 0.35))
+            : current
+        let next = min(100, max(0, Int(stepped.rounded())))
+        if next != percent {
+            percent = next
+        }
+        updateSpeed()
+    }
+
+    private func updateSpeed() {
+        var bps: Double?
+        if let fromProvider = speedProvider?(), fromProvider.isFinite, fromProvider > 0 {
+            bps = fromProvider
+        } else if upstreamSpeedBps.isFinite, upstreamSpeedBps > 0 {
+            bps = upstreamSpeedBps
+        }
+        guard let bps, bps >= 64 * 1024 else {
+            setSpeed(nil)
+            return
+        }
+        let mb = bps / (1024.0 * 1024.0)
+        let text = mb >= 1.0
+            ? String(format: "%.1f MB/s", mb)
+            : String(format: "%.0f KB/s", bps / 1024.0)
+        setSpeed(text)
+    }
+
+    private func setDetail(_ value: String) {
+        if detail != value { detail = value }
+    }
+
+    private func setSpeed(_ value: String?) {
+        if speedText != value { speedText = value }
+    }
+}
+
+/// Minimal centered preload HUD: crisp tabular percentage, thin progress bar,
+/// optional speed readout, and a calm secondary label. Renders only this leaf.
+struct StartupProgressView: View {
+    @ObservedObject var model: StartupProgressModel
+
+    var body: some View {
+        Group {
+            if model.isActive {
+                VStack(spacing: 9) {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text("\(model.percent)%")
+                            .font(.system(size: 24, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                        if let speed = model.speedText {
+                            Text("· \(speed)")
+                                .font(.system(size: 11, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(.white.opacity(0.68))
+                        }
+                    }
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.14))
+                            Capsule()
+                                .fill(AIOTheme.accentBright)
+                                .frame(width: max(0, geo.size.width * CGFloat(model.percent) / 100.0))
+                                .animation(.easeOut(duration: 0.16), value: model.percent)
+                        }
+                    }
+                    .frame(width: 144, height: 3)
+                    Text(model.detail)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .opacity(model.detail.isEmpty ? 0 : 1)
+                        .animation(.easeOut(duration: 0.14), value: model.detail)
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 15)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .transition(.opacity.combined(with: .scale(scale: 0.98)))
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: model.isActive)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Borderless minimal status capsule for seeks and audio/track changes.
+private struct PlaybackStatusToast: View {
+    let text: String?
+    let hidden: Bool
+
+    var body: some View {
+        Group {
+            if !hidden, let text, !text.isEmpty {
+                Text(text)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .background(Color.black.opacity(0.45), in: Capsule())
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: text)
+        .animation(.easeOut(duration: 0.15), value: hidden)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Isolated slide-over drawer host with a crisp 160 ms easeOut transition.
+private struct PlayerDrawerHost<Content: View>: View {
+    let isPresented: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            if isPresented {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    content()
+                }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+        .allowsHitTesting(isPresented)
+        .animation(.easeOut(duration: 0.16), value: isPresented)
+    }
+}
+

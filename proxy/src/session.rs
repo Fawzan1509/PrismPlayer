@@ -261,6 +261,7 @@ impl SessionManager {
                 buffer_ram_bytes: st.total_bytes,
                 buffer_ram_limit_bytes: st.buffer_limit_bytes,
                 ram_buffered_seconds: st.ram_buffered_seconds,
+                preload_percent: st.preload_percent,
                 remux_pacing_state: crate::diagnostics::remux_pacing_state_label(&st).to_string(),
                 avplayer_segment_index: st.highest_requested_seg,
                 ffmpeg_latest_segment_index: st.highest_committed_seg,
@@ -568,6 +569,7 @@ impl SessionManager {
         &self,
         session_id: &str,
     ) -> Result<crate::diagnostics::SessionHealthResponse, ApiError> {
+        let meter = self.upstream_meters.lock().await.get(session_id).cloned();
         let arc = self.find_session(session_id).await?;
         let mut guard = arc.lock().await;
         let (alive, error, failure_kind) = if let Some(ref mut proc) = guard.process {
@@ -594,6 +596,10 @@ impl SessionManager {
             Some(r) => Some(r.stats().await),
             None => None,
         };
+        let preload_percent = ring_stats.as_ref().map(|s| s.preload_percent);
+        let upstream_speed_bps = meter
+            .map(|m| m.sample_bps())
+            .filter(|v| v.is_finite() && *v > 0.0);
         Ok(crate::diagnostics::SessionHealthResponse {
             alive,
             error,
@@ -601,6 +607,8 @@ impl SessionManager {
             playback_mode: guard.playback_mode.as_str().to_string(),
             seek_offset_seconds: guard.seek_offset_seconds,
             ring_stats,
+            preload_percent,
+            upstream_speed_bps,
         })
     }
 
