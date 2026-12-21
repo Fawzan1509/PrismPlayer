@@ -1069,9 +1069,9 @@ struct DetailsView: View {
                                     HStack(spacing: 8) {
                                         Image(systemName: appState.showHiddenStreamsByProfile ? "chevron.down" : "chevron.right")
                                             .font(.system(size: 10, weight: .bold))
-                                        Text("\(appState.hiddenStreamsByProfile.count) stream\(appState.hiddenStreamsByProfile.count == 1 ? "" : "s") hidden by \(appState.activeHardwareProfileName) profile")
+                                        Text("\(appState.hiddenByProfileCount) hidden due to Mac hardware")
                                             .font(.system(size: 12, weight: .medium))
-                                        Text(appState.showHiddenStreamsByProfile ? "Hide" : "• Show anyway")
+                                        Text(appState.showHiddenStreamsByProfile ? "Hide" : "• Show Hidden Streams")
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(AIOTheme.accentBright)
                                         Spacer()

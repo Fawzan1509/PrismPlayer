@@ -2265,27 +2265,32 @@ async fn test_hls_ring_buffer_atomic_eviction_range_and_in_buffer_seek() {
 #[tokio::test]
 async fn test_hls_ring_backpressure_pause_resume_and_cancel() {
     use axum::body::Bytes;
-    use crate::hls_ring::{HlsRingBuffer, RingConfig};
+    use crate::hls_ring::{HlsRingBuffer, RingConfig, MIN_FORWARD_SEGMENTS};
 
+    // 1000-byte ring with 100-byte segments: 20-byte init + 9 segments = 920 bytes,
+    // which is exactly the 92% pacing threshold and still under the hard cap.
     let ring = HlsRingBuffer::new(RingConfig {
-        max_bytes: 1024,
+        max_bytes: 1000,
         rewind_percent: 15,
         forward_buffer_sec: 90,
         prebuffer_while_paused: true,
     });
 
-    // Fill the RAM budget to >= 92%: ahead segments must pause on backpressure.
-    assert!(ring.commit_file("init.mp4", Bytes::from(vec![0u8; 1000])).await);
+    assert!(ring.commit_file("init.mp4", Bytes::from(vec![0u8; 20])).await);
+    for i in 0..=8u64 {
+        assert!(ring.commit_file(&format!("seg_{i:05}.m4s"), Bytes::from(vec![0u8; 100])).await);
+    }
+    // 8 segments ahead of the player (>= forward cushion): ahead PUTs must pause.
     let r_wait = ring.clone();
     let waiter = tokio::spawn(async move {
-        r_wait.wait_for_backpressure("seg_00002.m4s").await
+        r_wait.wait_for_backpressure("seg_00009.m4s").await
     });
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert!(!waiter.is_finished(), "PUT ahead should pause while RAM budget is full");
 
-    // AVPlayer advances to seg_00002 -> that segment is no longer ahead of the playhead.
-    let _ = ring.commit_file("seg_00002.m4s", Bytes::from_static(b"ok")).await;
-    let _ = ring.get_file("seg_00002.m4s").await;
+    // AVPlayer advances to seg_00008 -> remaining ahead cushion drops below the
+    // minimum, so the pending PUT resumes instead of starving playback.
+    assert!(ring.get_file("seg_00008.m4s").await.is_some());
     let resumed = tokio::time::timeout(Duration::from_secs(2), waiter)
         .await
         .expect("backpressure waiter should resume when player reaches the segment")
@@ -2293,10 +2298,20 @@ async fn test_hls_ring_backpressure_pause_resume_and_cancel() {
     assert!(resumed);
     assert!(ring.stats().await.pacing_pauses >= 1);
 
-    // Verify cancellation unblocks a paused waiter immediately with `false`.
+    // Refill to the threshold with >= MIN_FORWARD_SEGMENTS ahead again, then check cancel.
+    for i in 9..=14u64 {
+        assert!(ring.commit_file(&format!("seg_{i:05}.m4s"), Bytes::from(vec![0u8; 100])).await);
+    }
+    let ahead = ring
+        .stats()
+        .await
+        .highest_committed_seg
+        .unwrap_or(0)
+        .saturating_sub(ring.stats().await.highest_requested_seg) as usize;
+    assert!(ahead >= MIN_FORWARD_SEGMENTS, "expected forward cushion, got {ahead}");
     let r_cancel = ring.clone();
     let waiter2 = tokio::spawn(async move {
-        r_cancel.wait_for_backpressure("seg_00020.m4s").await
+        r_cancel.wait_for_backpressure("seg_00015.m4s").await
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(!waiter2.is_finished());
@@ -2306,6 +2321,47 @@ async fn test_hls_ring_backpressure_pause_resume_and_cancel() {
         .expect("cancel must unblock backpressure waiter")
         .unwrap();
     assert!(!ok);
+}
+
+#[tokio::test]
+async fn test_hls_ring_wait_for_pending_segment_and_cancel() {
+    use axum::body::Bytes;
+    use crate::hls_ring::{HlsRingBuffer, RingConfig};
+
+    let ring = HlsRingBuffer::new(RingConfig::default());
+    assert!(ring.commit_file("init.mp4", Bytes::from_static(b"INIT")).await);
+
+    // A segment GET waits for ffmpeg to commit instead of failing immediately.
+    let r_wait = ring.clone();
+    let pending = tokio::spawn(async move {
+        r_wait.get_file_wait("seg_00000.m4s", Duration::from_secs(2)).await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!pending.is_finished(), "pending segment GET must wait");
+    assert!(ring.commit_file("seg_00000.m4s", Bytes::from_static(b"SEG0")).await);
+    let got = tokio::time::timeout(Duration::from_secs(2), pending)
+        .await
+        .expect("waiting segment GET must wake when committed")
+        .unwrap();
+    assert_eq!(got.as_deref(), Some(&b"SEG0"[..]));
+
+    // Unknown future segment times out cleanly instead of hanging forever.
+    let missing = ring.get_file_wait("seg_09999.m4s", Duration::from_millis(80)).await;
+    assert!(missing.is_none());
+
+    // Cancellation unblocks waiters immediately (seek/session teardown).
+    let r_cancel = ring.clone();
+    let waiter = tokio::spawn(async move {
+        r_cancel.get_file_wait("seg_00010.m4s", Duration::from_secs(5)).await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!waiter.is_finished());
+    ring.clear_and_cancel().await;
+    let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("cancel must unblock segment waiter")
+        .unwrap();
+    assert!(res.is_none());
 }
 
 #[tokio::test]
@@ -2797,6 +2853,88 @@ fn test_hardware_profile_filter_matrix() {
     assert!(vis.iter().any(|s| s.title.contains("AV1")));
     assert!(hid.iter().any(|h| h.reasons.contains(&"SDR Display".to_string())));
     assert!(hid.iter().any(|h| h.reasons.contains(&"Above Panel Res".to_string())));
+}
+
+#[test]
+fn test_strict_native_filter_excludes_unsupported_codecs_bitdepth_and_hdr() {
+    use crate::hardware::{filter_streams_for_hardware, find_profile_by_id, select_autoplay_stream_index};
+    use crate::provider::StreamCandidate;
+
+    let make = |title: &str, quality: &str, res_rank: u8, hdr: Option<&str>, hdr_rank: u8| StreamCandidate {
+        provider_id: "p1".to_string(),
+        provider_name: "Test".to_string(),
+        provider_kind: "stremio".to_string(),
+        title: title.to_string(),
+        name: String::new(),
+        url: Some("https://cdn.example/v.mkv".to_string()),
+        info_hash: None,
+        file_idx: None,
+        seeders: Some(50),
+        sources: vec![],
+        headers: HashMap::new(),
+        subtitles: vec![],
+        quality: quality.to_string(),
+        hdr_tag: hdr.map(String::from),
+        audio_tag: Some("E-AC-3".to_string()),
+        size_text: Some("2.0 GB".to_string()),
+        size_gb: Some(2.0),
+        size_bytes: Some(2_000_000_000),
+        languages: vec!["English".to_string()],
+        is_hls: false,
+        resolution_rank: res_rank,
+        hdr_rank,
+        audio_rank: 3,
+        provider_order: 0,
+    };
+
+    let sample = vec![
+        make("Movie.1080p.WEB-DL.H264.8bit", "1080p", 2, None, 0),
+        make("Movie.1080p.WEB-DL.HEVC.10bit", "1080p", 2, None, 0),
+        make("Movie.1080p.WEB-DL.H264.10bit.Hi10P", "1080p", 2, None, 0),
+        make("Movie.1080p.WEB-DL.VP9", "1080p", 2, None, 0),
+        make("Movie.1080p.WEB-DL.AV1.10bit", "1080p", 2, None, 0),
+        make("Movie.1080p.WEB-DL.HDR10.HEVC", "1080p", 2, Some("HDR10"), 2),
+        make("Movie.1080p.WEB-DL.HEVC.12bit", "1080p", 2, None, 0),
+        make("Movie.1080p.WEB-DL.VC1", "1080p", 2, None, 0),
+    ];
+    let mut settings = crate::store::AppSettings::default();
+    assert!(settings.hide_unsupported_streams, "strict native filter defaults ON");
+
+    // 1. MacBook Air M1 (SDR, no HW AV1): only 8-bit H.264 and 10-bit SDR HEVC stay visible.
+    let m1_air = find_profile_by_id("air_13_m1").unwrap();
+    let (vis, hid) = filter_streams_for_hardware(sample.clone(), &m1_air, &settings, None, true);
+    assert_eq!(vis.len(), 2, "only native 8-bit H.264 + 10-bit HEVC visible");
+    assert_eq!(hid.len(), 6, "six unsupported streams hidden");
+    let reason_of = |needle: &str| -> Vec<String> {
+        hid.iter()
+            .find(|h| h.stream.title.contains(needle))
+            .map(|h| h.reasons.clone())
+            .unwrap_or_default()
+    };
+    assert!(reason_of("Hi10P").contains(&"10-bit H.264".to_string()));
+    assert!(reason_of("VP9").contains(&"Non-Native Codec".to_string()));
+    assert!(reason_of("AV1").contains(&"No HW AV1".to_string()));
+    assert!(reason_of("HDR10").contains(&"SDR Display".to_string()));
+    assert!(reason_of("12bit").contains(&"12-Bit".to_string()));
+    assert!(reason_of("VC1").contains(&"Non-Native Codec".to_string()));
+
+    // Hidden streams are excluded from Smart Auto-Play selection.
+    let pick = select_autoplay_stream_index(&vis, &settings).and_then(|i| vis.get(i));
+    assert!(pick.is_some());
+    assert!(!pick.unwrap().title.contains("AV1"));
+
+    // 2. MacBook Air M3 (SDR, HW AV1): 10-bit AV1 becomes visible too.
+    let m3_air = find_profile_by_id("air_13_m3").unwrap();
+    let (vis_m3, hid_m3) = filter_streams_for_hardware(sample.clone(), &m3_air, &settings, None, true);
+    assert_eq!(vis_m3.len(), 3);
+    assert!(vis_m3.iter().any(|s| s.title.contains("AV1")));
+    assert_eq!(hid_m3.len(), 5);
+
+    // 3. Strict filter OFF: the native gate is skipped and all 1080p streams stay visible.
+    settings.hide_unsupported_streams = false;
+    let (vis_off, hid_off) = filter_streams_for_hardware(sample, &m1_air, &settings, None, true);
+    assert_eq!(vis_off.len(), 8, "strict filter off shows every 1080p stream");
+    assert_eq!(hid_off.len(), 0);
 }
 
 // =============================================================================
@@ -3941,19 +4079,20 @@ async fn test_memory_pressure_pauses_ahead_buffering_and_trims_behind() {
     });
     let mb = 1024 * 1024;
     assert!(ring.commit_file("init.mp4", Bytes::from(vec![1u8; 4096])).await);
-    for i in 0..12u64 {
+    for i in 0..18u64 {
         assert!(
             ring.commit_file(&format!("seg_{i:05}.m4s"), Bytes::from(vec![0u8; mb]))
                 .await
         );
     }
-    // Playback at seg 10 keeps segments 0..9 behind the playhead.
+    // Playback at seg 10 keeps segments 0..9 behind the playhead, with 7 segments
+    // (11..17) of forward cushion ahead of it.
     assert!(ring.get_file("seg_00010.m4s").await.is_some());
     let before = ring.stats().await;
-    assert_eq!(before.buffered_segments, 12);
+    assert_eq!(before.buffered_segments, 18);
 
     let r_wait = ring.clone();
-    let waiter = tokio::spawn(async move { r_wait.wait_for_backpressure("seg_00011.m4s").await });
+    let waiter = tokio::spawn(async move { r_wait.wait_for_backpressure("seg_00018.m4s").await });
 
     ring.set_memory_pressure(true).await;
     let st = ring.stats().await;
@@ -4220,4 +4359,293 @@ async fn test_audio_output_presets_persistence_and_validation() {
     assert_eq!(raw.audio_output_presets.airpods.audio_offset_ms, 500);
     assert_eq!(raw.audio_output_presets.speakers.audio_offset_ms, -500);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// =============================================================================
+// Resilient Buffering & Reconnect Regression Tests
+// =============================================================================
+
+fn resilience_test_video() -> crate::probe::VideoStreamInfo {
+    use crate::probe::{DynamicRange, VideoRemuxMode, VideoRemuxStrategy, VideoStreamInfo};
+    VideoStreamInfo {
+        stream_index: 0,
+        codec: "hevc".to_string(),
+        profile: Some("Main 10".to_string()),
+        codec_tag: None,
+        width: 1920,
+        height: 1080,
+        pix_fmt: Some("yuv420p10le".to_string()),
+        frame_rate: Some("24000/1001".to_string()),
+        color_space: None,
+        color_transfer: Some("smpte2084".to_string()),
+        color_primaries: None,
+        dynamic_range: DynamicRange::Hdr10,
+        dolby_vision: None,
+        remux_strategy: VideoRemuxStrategy {
+            mode: VideoRemuxMode::CopyHdr10Hvc1,
+            tag: Some("hvc1".to_string()),
+            note: String::new(),
+        },
+    }
+}
+
+fn resilience_test_audio() -> crate::probe::AudioStreamInfo {
+    use crate::probe::{AudioAction, AudioStreamInfo};
+    AudioStreamInfo {
+        stream_index: 1,
+        audio_order: 0,
+        codec: "eac3".to_string(),
+        profile: None,
+        channels: 6,
+        channel_layout: Some("5.1".to_string()),
+        sample_rate: Some(48000),
+        bit_rate: Some(640_000),
+        language: Some("eng".to_string()),
+        title: None,
+        is_default: true,
+        is_atmos: false,
+        action: AudioAction::Copy,
+        display_name: "E-AC-3".to_string(),
+    }
+}
+
+#[test]
+fn test_ffmpeg_http_input_reconnect_resilience_args() {
+    use crate::ffmpeg::{build_remux_input_and_codec_args, RemuxConfig, RemuxOutput};
+    let video = resilience_test_video();
+    let audio = resilience_test_audio();
+    let hdrs = HashMap::new();
+    let out_dir = PathBuf::from("/tmp/out");
+
+    let http_args = build_remux_input_and_codec_args(&RemuxConfig {
+        url: "https://cdn.example/movie.mkv",
+        headers: &hdrs,
+        output: RemuxOutput::Disk(&out_dir),
+        seek_seconds: 0.0,
+        video: &video,
+        audio: Some(&audio),
+        audio_fallback: &AudioFallbackMode::Eac3,
+        night_mode: false,
+        convert_dv_p7: false,
+        dovi_rpu_available: true,
+        audio_offset_ms: 0,
+    });
+    let has_pair = |args: &[String], k: &str, v: &str| {
+        args.windows(2).any(|w| w[0] == k && w[1] == v)
+    };
+    assert!(has_pair(&http_args, "-reconnect", "1"));
+    assert!(has_pair(&http_args, "-reconnect_streamed", "1"));
+    assert!(has_pair(&http_args, "-reconnect_on_network_error", "1"));
+    assert!(has_pair(
+        &http_args,
+        "-reconnect_on_http_error",
+        "408,429,500,502,503,504"
+    ));
+    assert!(has_pair(&http_args, "-reconnect_delay_max", "5"));
+    assert!(has_pair(&http_args, "-reconnect_max_retries", "8"));
+    assert!(has_pair(&http_args, "-rw_timeout", crate::ffmpeg::HTTP_RW_TIMEOUT_US));
+
+    let p2p_args = build_remux_input_and_codec_args(&RemuxConfig {
+        url: "http://127.0.0.1:8090/stream?link=magnet%3A%3Fxt%3Durn%3Abtih%3Aabc&index=0&play",
+        headers: &hdrs,
+        output: RemuxOutput::Disk(&out_dir),
+        seek_seconds: 0.0,
+        video: &video,
+        audio: Some(&audio),
+        audio_fallback: &AudioFallbackMode::Eac3,
+        night_mode: false,
+        convert_dv_p7: false,
+        dovi_rpu_available: true,
+        audio_offset_ms: 0,
+    });
+    assert!(has_pair(&p2p_args, "-reconnect_on_network_error", "1"));
+    assert!(has_pair(&p2p_args, "-reconnect_delay_max", "5"));
+    assert!(has_pair(&p2p_args, "-rw_timeout", crate::ffmpeg::P2P_RW_TIMEOUT_US));
+
+    // Local files never get HTTP reconnect flags.
+    let file_args = build_remux_input_and_codec_args(&RemuxConfig {
+        url: "/tmp/movie.mkv",
+        headers: &hdrs,
+        output: RemuxOutput::Disk(&out_dir),
+        seek_seconds: 0.0,
+        video: &video,
+        audio: Some(&audio),
+        audio_fallback: &AudioFallbackMode::Eac3,
+        night_mode: false,
+        convert_dv_p7: false,
+        dovi_rpu_available: true,
+        audio_offset_ms: 0,
+    });
+    assert!(!file_args.iter().any(|a| a == "-reconnect"));
+}
+
+#[test]
+fn test_classify_ffmpeg_failure_categories() {
+    use crate::diagnostics::classify_ffmpeg_failure;
+    assert_eq!(
+        classify_ffmpeg_failure(Some(1), "Error opening input: Connection timed out"),
+        "upstream timeout (ffmpeg exit code 1)"
+    );
+    assert_eq!(
+        classify_ffmpeg_failure(Some(1), "Server returned 503 Service Unavailable"),
+        "upstream HTTP 5xx (ffmpeg exit code 1)"
+    );
+    assert_eq!(
+        classify_ffmpeg_failure(Some(2), "HTTP error 403 Forbidden"),
+        "upstream HTTP 4xx (ffmpeg exit code 2)"
+    );
+    assert_eq!(
+        classify_ffmpeg_failure(Some(1), "Connection reset by peer"),
+        "upstream connection dropped (ffmpeg exit code 1)"
+    );
+    assert_eq!(
+        classify_ffmpeg_failure(Some(1), "Conversion failed!"),
+        "ffmpeg exit code 1"
+    );
+    assert_eq!(classify_ffmpeg_failure(None, ""), "ffmpeg terminated by signal");
+}
+
+#[tokio::test]
+async fn test_hls_segment_get_waits_instead_of_404_when_buffering() {
+    use axum::body::Bytes;
+    use crate::ffmpeg::ToolPaths;
+
+    let dir = temp_test_dir("segment-wait");
+    let tools = ToolPaths {
+        ffmpeg: None,
+        ffprobe: None,
+        dovi_tool: None,
+        dovi_rpu_available: false,
+        ffmpeg_version: None,
+    };
+    let probe_cache = crate::probe::ProbeCache::load_from_path(dir.join("cache.json"), 10, 60);
+    let sessions = crate::session::SessionManager::new(
+        tools,
+        "http://127.0.0.1:11480".to_string(),
+        probe_cache,
+    )
+    .unwrap();
+    let (_token, ring) = sessions.register_test_ring("sess-wait", 1).await;
+    assert!(ring.commit_file("init.mp4", Bytes::from_static(b"INIT")).await);
+
+    // While the segment is still buffering, GET waits and then returns 503 (not 404).
+    let err = sessions
+        .get_hls_bytes_wait("sess-wait", None, "seg_00000.m4s", Duration::from_millis(60))
+        .await
+        .expect_err("missing segment must not return bytes");
+    assert_eq!(err.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err.code, "segment_not_ready");
+
+    // A segment that arrives within the wait window is served without error.
+    let r_commit = ring.clone();
+    let committer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        r_commit
+            .commit_file("seg_00000.m4s", Bytes::from_static(b"SEG0"))
+            .await
+    });
+    let bytes = sessions
+        .get_hls_bytes_wait("sess-wait", None, "seg_00000.m4s", Duration::from_secs(2))
+        .await
+        .expect("late-arriving segment must be served");
+    assert!(committer.await.unwrap());
+    assert_eq!(&bytes[..], b"SEG0");
+
+    let _ = sessions.delete_session("sess-wait").await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_hls_proxy_retries_transient_503_and_preserves_range() {
+    use axum::extract::State;
+    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct MockState {
+        hits: Arc<AtomicUsize>,
+        saw_range: Arc<tokio::sync::Mutex<Option<String>>>,
+    }
+
+    async fn seg_handler(State(st): State<MockState>, headers: HeaderMap) -> Response {
+        let n = st.hits.fetch_add(1, Ordering::SeqCst);
+        if let Some(r) = headers.get("range").and_then(|v| v.to_str().ok()) {
+            *st.saw_range.lock().await = Some(r.to_string());
+        }
+        if n == 0 {
+            return (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response();
+        }
+        let mut resp = (StatusCode::PARTIAL_CONTENT, "0123456789").into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 0-9/10"),
+        );
+        resp.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+        resp
+    }
+
+    async fn always_503() -> Response {
+        (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response()
+    }
+
+    let state = MockState {
+        hits: Arc::new(AtomicUsize::new(0)),
+        saw_range: Arc::new(tokio::sync::Mutex::new(None)),
+    };
+    let app = Router::new()
+        .route("/seg.m4s", get(seg_handler))
+        .route("/always503.m4s", get(always_503))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = HttpClient::new();
+
+    let mut incoming = HeaderMap::new();
+    incoming.insert(header::RANGE, HeaderValue::from_static("bytes=0-9"));
+    let resp = crate::hls_proxy::proxy_stream_url(
+        &http,
+        "http://127.0.0.1:11480",
+        &format!("http://127.0.0.1:{port}/seg.m4s"),
+        &HashMap::new(),
+        &incoming,
+        false,
+        "",
+    )
+    .await
+    .expect("proxy_stream_url must retry transient 503");
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(state.hits.load(Ordering::SeqCst), 2, "first 503 must be retried");
+    assert_eq!(
+        state.saw_range.lock().await.as_deref(),
+        Some("bytes=0-9"),
+        "Range header must be forwarded on retry"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), 64).await.unwrap();
+    assert_eq!(&body[..], b"0123456789");
+
+    // When retries are exhausted the proxy returns 503 + Retry-After so AVPlayer retries.
+    let exhausted = crate::hls_proxy::proxy_stream_url(
+        &http,
+        "http://127.0.0.1:11480",
+        &format!("http://127.0.0.1:{port}/always503.m4s"),
+        &HashMap::new(),
+        &HeaderMap::new(),
+        false,
+        "",
+    )
+    .await
+    .expect("exhausted retries must map to an HTTP 503 response");
+    assert_eq!(exhausted.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        exhausted.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    srv.abort();
 }

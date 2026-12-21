@@ -181,6 +181,7 @@ impl RemuxProcess {
             .unwrap_or_default()
     }
 
+    #[allow(dead_code)]
     pub fn try_exit_status(&mut self) -> Option<String> {
         let last = self.children.last_mut()?;
         match last.try_wait() {
@@ -523,6 +524,37 @@ pub(crate) fn build_hls_put_multi_audio_output_args(
     ]
 }
 
+/// Read timeout for upstream HTTP inputs (30s for CDN/Debrid, 60s for sparse P2P).
+pub(crate) const HTTP_RW_TIMEOUT_US: &str = "30000000";
+pub(crate) const P2P_RW_TIMEOUT_US: &str = "60000000";
+/// Bounded reconnect policy shared by all HTTP inputs: retry transient network
+/// errors, EOF drops, and transient HTTP statuses with a 5s max delay so a true
+/// dead stream still fails cleanly after a bounded number of attempts.
+pub(crate) fn http_resilience_args(is_p2p: bool) -> Vec<String> {
+    vec![
+        "-reconnect".to_string(),
+        "1".to_string(),
+        "-reconnect_streamed".to_string(),
+        "1".to_string(),
+        "-reconnect_on_network_error".to_string(),
+        "1".to_string(),
+        "-reconnect_on_http_error".to_string(),
+        "408,429,500,502,503,504".to_string(),
+        "-reconnect_delay_max".to_string(),
+        "5".to_string(),
+        "-reconnect_max_retries".to_string(),
+        "8".to_string(),
+        "-reconnect_delay_total_max".to_string(),
+        "60".to_string(),
+        "-rw_timeout".to_string(),
+        if is_p2p {
+            P2P_RW_TIMEOUT_US.to_string()
+        } else {
+            HTTP_RW_TIMEOUT_US.to_string()
+        },
+    ]
+}
+
 /// Builds the input + seek + copy/audio arguments for a single-input or offset-audio remux.
 /// Exposed as `pub(crate)` for unit testing exact CLI flag generation.
 pub(crate) fn build_remux_input_and_codec_args(cfg: &RemuxConfig<'_>) -> Vec<String> {
@@ -539,17 +571,7 @@ pub(crate) fn build_remux_input_and_codec_args(cfg: &RemuxConfig<'_>) -> Vec<Str
                 out.push("-headers".to_string());
                 out.push(hdr_str);
             }
-            let rw_timeout = if is_p2p { "45000000" } else { "15000000" };
-            out.extend([
-                "-reconnect".to_string(),
-                "1".to_string(),
-                "-reconnect_streamed".to_string(),
-                "1".to_string(),
-                "-reconnect_delay_max".to_string(),
-                "3".to_string(),
-                "-rw_timeout".to_string(),
-                rw_timeout.to_string(),
-            ]);
+            out.extend(http_resilience_args(is_p2p));
         }
     };
 
@@ -727,6 +749,8 @@ fn spawn_dv_p7_convert_pipeline(
         None => Stdio::piped(),
     };
 
+    let is_p2p = crate::debrid::is_torrserver_stream_url(cfg.url);
+
     // Stage 1: demux raw HEVC Annex B from upstream MKV.
     let mut demux = Command::new(ffmpeg);
     demux.args(["-hide_banner", "-loglevel", "warning", "-nostdin"]);
@@ -734,16 +758,7 @@ fn spawn_dv_p7_convert_pipeline(
         if let Some(hdr_str) = format_ffmpeg_headers(cfg.headers) {
             demux.args(["-headers", &hdr_str]);
         }
-        demux.args([
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "3",
-            "-rw_timeout",
-            "15000000",
-        ]);
+        demux.args(http_resilience_args(is_p2p));
     }
     if cfg.seek_seconds > 0.05 {
         demux.args(["-ss", &format!("{:.3}", cfg.seek_seconds)]);
@@ -788,16 +803,7 @@ fn spawn_dv_p7_convert_pipeline(
             if let Some(hdr_str) = format_ffmpeg_headers(cfg.headers) {
                 mux.args(["-headers", &hdr_str]);
             }
-            mux.args([
-                "-reconnect",
-                "1",
-                "-reconnect_streamed",
-                "1",
-                "-reconnect_delay_max",
-                "3",
-                "-rw_timeout",
-                "15000000",
-            ]);
+            mux.args(http_resilience_args(is_p2p));
         }
         if cfg.seek_seconds > 0.05 {
             mux.args(["-ss", &format!("{:.3}", cfg.seek_seconds)]);
@@ -940,17 +946,7 @@ pub async fn extract_subtitle_vtt(
             cmd.args(["-headers", &hdr_str]);
         }
         let is_p2p = crate::debrid::is_torrserver_stream_url(url);
-        let rw_timeout = if is_p2p { "45000000" } else { "15000000" };
-        cmd.args([
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "3",
-            "-rw_timeout",
-            rw_timeout,
-        ]);
+        cmd.args(http_resilience_args(is_p2p));
     }
     cmd.args([
         "-i",

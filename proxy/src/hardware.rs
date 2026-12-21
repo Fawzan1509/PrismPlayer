@@ -473,12 +473,23 @@ pub fn filter_streams_for_hardware(
         let mut reasons = Vec::new();
         let meta = format!("{} {}", stream.title, stream.name).to_ascii_lowercase();
 
-        // 1. Unsupported codec rules (always tied to Mac chip hardware).
-        if !profile.hw_av1 && has_av1_tag(&meta) {
-            reasons.push("No HW AV1".to_string());
-        }
-        if settings.hardware_strict_codec && has_non_native_codec(&meta) {
-            reasons.push("Non-Native Codec".to_string());
+        // 1. Strict native gate: unsupported codecs, bit depths, and HDR profiles on this
+        //    Mac chip + active display. Users can turn `hide_unsupported_streams` off in
+        //    Settings -> Playback to see these streams again (ranked lower, not auto-played).
+        let strict_native = settings.hide_unsupported_streams;
+        if strict_native {
+            if !profile.hw_av1 && has_av1_tag(&meta) {
+                reasons.push("No HW AV1".to_string());
+            }
+            if settings.hardware_strict_codec && has_non_native_codec(&meta) {
+                reasons.push("Non-Native Codec".to_string());
+            }
+            if has_12bit_tag(&meta) {
+                reasons.push("12-Bit".to_string());
+            }
+            if has_h264_10bit_tag(&meta) {
+                reasons.push("10-bit H.264".to_string());
+            }
         }
 
         // 2. 8K streams hidden on all MacBook screens.
@@ -488,10 +499,12 @@ pub fn filter_streams_for_hardware(
 
         // 3. HDR / Dolby Vision filtering (bandwidth saver on SDR displays + DV P7 guard).
         let is_hdr = stream.hdr_rank > 0 || has_hdr_or_dv_tag(&meta);
-        if !effective_hdr && is_hdr {
-            reasons.push("SDR Display".to_string());
-        } else if effective_hdr && has_dv_p7_tag(&meta) && !dovi_rpu_available {
-            reasons.push("DV P7".to_string());
+        if strict_native {
+            if !effective_hdr && is_hdr {
+                reasons.push("SDR Display".to_string());
+            } else if effective_hdr && has_dv_p7_tag(&meta) && !dovi_rpu_available {
+                reasons.push("DV P7".to_string());
+            }
         }
 
         // 4. Resolution cap.
@@ -656,6 +669,37 @@ fn has_non_native_codec(lc: &str) -> bool {
         || contains_token(lc, "divx")
         || lc.contains("mpeg-2")
         || lc.contains("mpeg2")
+        || contains_token(lc, "vp9")
+        || contains_token(lc, "vp8")
+}
+
+/// 12-bit video (HEVC/AVC Main12) is not natively decodable by AVPlayer on Apple Silicon.
+fn has_12bit_tag(lc: &str) -> bool {
+    contains_token(lc, "12bit")
+        || lc.contains("12-bit")
+        || lc.contains("12 bit")
+        || contains_token(lc, "hi12p")
+        || contains_token(lc, "main12")
+}
+
+
+fn has_h264_tag(lc: &str) -> bool {
+    contains_token(lc, "h264")
+        || contains_token(lc, "h.264")
+        || contains_token(lc, "avc")
+        || contains_token(lc, "x264")
+}
+
+/// AVPlayer only decodes 8-bit H.264 natively; Hi10P / 10-bit AVC is not supported.
+fn has_h264_10bit_tag(lc: &str) -> bool {
+    if !has_h264_tag(lc) {
+        return false;
+    }
+    contains_token(lc, "10bit")
+        || lc.contains("10-bit")
+        || lc.contains("10 bit")
+        || contains_token(lc, "hi10p")
+        || contains_token(lc, "hi10")
 }
 
 fn has_8k_tag(lc: &str) -> bool {

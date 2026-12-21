@@ -6,7 +6,27 @@ use std::time::Duration;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Response};
 use serde::Deserialize;
+use tokio::time::sleep;
 use url::Url;
+
+/// HTTP statuses that are usually transient and safe to retry for idempotent GETs.
+pub fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn is_transient_transport_error(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect() || err.is_request()
+}
+
+fn retry_backoff(attempt: usize) -> Duration {
+    // Short bounded backoff: 250ms, 600ms, 1200ms.
+    let ms = match attempt {
+        0 => 250u64,
+        1 => 600u64,
+        _ => 1200u64,
+    };
+    Duration::from_millis(ms)
+}
 
 use crate::error::ApiError;
 
@@ -72,6 +92,9 @@ impl HttpClient {
             .pool_max_idle_per_host(16)
             .pool_idle_timeout(Duration::from_secs(90))
             .connect_timeout(Duration::from_secs(10))
+            // Generous per-read timeout so a dead upstream fails cleanly without
+            // cutting off long media transfers that are actively flowing.
+            .read_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::limited(6))
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -89,6 +112,7 @@ impl HttpClient {
     }
 
     /// Client with no total-request timeout for streaming media pass-through.
+    #[allow(dead_code)]
     pub fn streaming(&self) -> &Client {
         &self.stream_client
     }
@@ -129,6 +153,127 @@ impl HttpClient {
                 ))
             }
         }
+    }
+
+    /// Retrying GET for HLS playlists/segments: retries transient transport errors
+    /// and transient 5xx/408/429 statuses with short bounded backoff, and keeps
+    /// the DoH fallback for DNS failures. Returns the final response even if it
+    /// is still a retryable error status so callers can map it to 503.
+    pub async fn get_with_doh_resilient(
+        &self,
+        url_str: &str,
+        headers: &HashMap<String, String>,
+        doh_enabled: bool,
+        doh_url: &str,
+        timeout: Duration,
+    ) -> Result<Response, ApiError> {
+        let hdrs = build_header_map(headers);
+        let mut last_detail = String::new();
+        for attempt in 0..3usize {
+            let sent = self
+                .inner
+                .get(url_str)
+                .headers(hdrs.clone())
+                .timeout(timeout)
+                .send()
+                .await;
+            match sent {
+                Ok(resp) => {
+                    if is_retryable_status(resp.status()) && attempt < 2 {
+                        last_detail = format!("HTTP {}", resp.status().as_u16());
+                        eprintln!(
+                            "[http] transient {last_detail} for upstream request, retry {}/3",
+                            attempt + 1
+                        );
+                        sleep(retry_backoff(attempt)).await;
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    last_detail = err.to_string();
+                    if attempt < 2 && is_transient_transport_error(&err) {
+                        eprintln!(
+                            "[http] transient error ({last_detail}) for upstream request, retry {}/3",
+                            attempt + 1
+                        );
+                        sleep(retry_backoff(attempt)).await;
+                        continue;
+                    }
+                    if doh_enabled && (err.is_connect() || err.is_request()) {
+                        if let Some(resp) = self
+                            .retry_via_doh(url_str, hdrs, doh_url, timeout)
+                            .await
+                        {
+                            return Ok(resp);
+                        }
+                    }
+                    return Err(ApiError::bad_gateway(
+                        "upstream_fetch_failed",
+                        format!("Request to '{url_str}' failed: {err}"),
+                    ));
+                }
+            }
+        }
+        Err(ApiError::bad_gateway(
+            "upstream_fetch_failed",
+            format!("Request to '{url_str}' failed after retries: {last_detail}"),
+        ))
+    }
+
+    /// Retrying streaming GET (no total-request timeout, 30s read timeout). Used for
+    /// media pass-through and HLS segments so upstream 5xx/timeouts/connection
+    /// resets are retried with short backoff before any body bytes are sent.
+    pub async fn get_streaming_resilient(
+        &self,
+        url_str: &str,
+        headers: &HashMap<String, String>,
+        max_attempts: usize,
+    ) -> Result<Response, ApiError> {
+        let hdrs = build_header_map(headers);
+        let attempts = max_attempts.max(1);
+        let mut last_detail = String::new();
+        for attempt in 0..attempts {
+            match self
+                .stream_client
+                .get(url_str)
+                .headers(hdrs.clone())
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    if is_retryable_status(resp.status()) && attempt + 1 < attempts {
+                        last_detail = format!("HTTP {}", resp.status().as_u16());
+                        eprintln!(
+                            "[upstream] transient {last_detail}, retry {}/{attempts}",
+                            attempt + 1
+                        );
+                        sleep(retry_backoff(attempt)).await;
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    last_detail = err.to_string();
+                    if attempt + 1 < attempts && is_transient_transport_error(&err) {
+                        eprintln!(
+                            "[upstream] transient error ({last_detail}), retry {}/{attempts}",
+                            attempt + 1
+                        );
+                        sleep(retry_backoff(attempt)).await;
+                        continue;
+                    }
+                    return Err(ApiError::bad_gateway(
+                        "upstream_proxy_failed",
+                        format!("Upstream media request failed: {err}"),
+                    ));
+                }
+            }
+        }
+        Err(ApiError::bad_gateway(
+            "upstream_proxy_failed",
+            format!("Upstream media request failed after retries: {last_detail}"),
+        ))
     }
 
     /// SSRF-safe outbound HTTP request used by sandboxed JavaScript plugins.

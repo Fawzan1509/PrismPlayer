@@ -10,8 +10,13 @@ let package = Package(
         .executable(name: "MkvPlayer", targets: ["MkvPlayer"])
     ],
     targets: [
+        .target(
+            name: "MkvPlayerCore",
+            path: "Sources/MkvPlayerCore"
+        ),
         .executableTarget(
             name: "MkvPlayer",
+            dependencies: ["MkvPlayerCore"],
             path: "Sources/MkvPlayer",
             linkerSettings: [
                 .linkedFramework("AVFoundation"),
@@ -19,6 +24,11 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
             ]
+        ),
+        .testTarget(
+            name: "MkvPlayerCoreTests",
+            dependencies: ["MkvPlayerCore"],
+            path: "Tests/MkvPlayerCoreTests"
         )
     ]
 )

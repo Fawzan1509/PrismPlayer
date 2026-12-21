@@ -208,9 +208,47 @@ pub fn remux_pacing_state_label(stats: &RingStats) -> &'static str {
 pub struct SessionHealthResponse {
     pub alive: bool,
     pub error: Option<String>,
+    /// Classified reason for a dead remux process (for diagnostics/reconnect UI).
+    pub failure_kind: Option<String>,
     pub playback_mode: String,
     pub seek_offset_seconds: f64,
     pub ring_stats: Option<RingStats>,
+}
+
+/// Classifies a non-zero ffmpeg exit into a clear reconnect reason using the exit
+/// code and recent stderr tail (upstream timeout, HTTP status, connection drop).
+pub fn classify_ffmpeg_failure(exit_code: Option<i32>, stderr_tail: &str) -> String {
+    let code_note = match exit_code {
+        Some(code) => format!("ffmpeg exit code {code}"),
+        None => "ffmpeg terminated by signal".to_string(),
+    };
+    let lower = stderr_tail.to_ascii_lowercase();
+    let category = if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection timeout")
+    {
+        "upstream timeout"
+    } else if lower.contains("server returned 5")
+        || lower.contains("http error 5")
+        || lower.contains("503 service")
+        || lower.contains("502 bad gateway")
+        || lower.contains("504 gateway")
+    {
+        "upstream HTTP 5xx"
+    } else if lower.contains("server returned 4") || lower.contains("http error 4") {
+        "upstream HTTP 4xx"
+    } else if lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("connection refused")
+        || lower.contains("input/output error")
+        || lower.contains("end of file")
+        || lower.contains("connection closed")
+    {
+        "upstream connection dropped"
+    } else {
+        return code_note;
+    };
+    format!("{category} ({code_note})")
 }
 
 #[derive(Debug, Clone, Serialize)]

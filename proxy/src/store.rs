@@ -208,6 +208,10 @@ pub struct AppSettings {
     pub hardware_allow_4k_remux: bool,
     #[serde(default = "default_true")]
     pub hardware_adapt_display: bool,
+    /// Strict native filter: hide streams with codecs, bit depths, or HDR profiles
+    /// that the active Mac / display cannot decode natively.
+    #[serde(default = "default_true")]
+    pub hide_unsupported_streams: bool,
     // Smart Auto-Play & Track Rules
     #[serde(default = "default_preferred_audio_lang")]
     pub preferred_audio_lang: String,
@@ -370,6 +374,7 @@ impl Default for AppSettings {
             hardware_allow_4k_sdr: false,
             hardware_allow_4k_remux: true,
             hardware_adapt_display: true,
+            hide_unsupported_streams: true,
             preferred_audio_lang: default_preferred_audio_lang(),
             original_audio_preferred_subs: true,
             default_subtitle_mode: default_subtitle_mode(),

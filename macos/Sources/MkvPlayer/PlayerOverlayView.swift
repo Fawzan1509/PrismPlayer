@@ -283,6 +283,9 @@ struct PlayerOverlayView: View {
             }
         }
         .environment(\.colorScheme, .dark)
+        .onDisappear {
+            vm.handlePlayerViewDisappear()
+        }
     }
 
     private var topBar: some View {

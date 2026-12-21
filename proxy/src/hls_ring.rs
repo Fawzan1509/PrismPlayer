@@ -69,6 +69,12 @@ impl Default for RingConfig {
 pub const RAM_PACING_FILL_PERCENT: usize = 92;
 /// Generous segment safety cap so low-bitrate streams can fill the user's RAM budget.
 pub const MAX_RING_SEGMENTS: usize = 600;
+/// Minimum completed segments kept behind the playhead for instant rewind and
+/// to cover AVPlayer prefetching slightly out of order.
+pub const MIN_REWIND_SEGMENTS: usize = 2;
+/// Minimum buffered segments ahead of the playhead before RAM pacing or memory
+/// pressure is allowed to pause new ffmpeg PUTs (~36s at 6s segments).
+pub const MIN_FORWARD_SEGMENTS: usize = 6;
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct RingStats {
@@ -158,6 +164,10 @@ impl HlsRingBuffer {
         constant_time_eq(self.token.as_bytes(), candidate.as_bytes())
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
     #[allow(dead_code)]
     pub async fn config(&self) -> RingConfig {
         self.inner.read().await.config.clone()
@@ -239,7 +249,16 @@ impl HlsRingBuffer {
                 let threshold =
                     inner.config.max_bytes.saturating_mul(RAM_PACING_FILL_PERCENT) / 100;
                 let ahead_of_player = seg_idx > inner.highest_requested_seg;
+                // Never pause ahead buffering until a minimum forward cushion is
+                // already in RAM, so a brief memory-pressure/threshold hit cannot
+                // starve AVPlayer and trigger a false reconnect.
+                let ahead_segments = inner
+                    .segments
+                    .values()
+                    .filter(|(idx, _)| *idx > inner.highest_requested_seg)
+                    .count();
                 ahead_of_player
+                    && ahead_segments >= MIN_FORWARD_SEGMENTS
                     && (inner.memory_pressure
                         || inner.total_bytes >= threshold
                         || inner.segments.len() >= MAX_RING_SEGMENTS)
@@ -358,6 +377,54 @@ impl HlsRingBuffer {
         Some(data)
     }
 
+    /// Like `get_file`, but waits up to `wait` for a not-yet-committed segment to
+    /// arrive from ffmpeg instead of returning `None` immediately. This prevents
+    /// transient 404s to AVPlayer when upstream throughput dips briefly. Returns
+    /// `None` on timeout, ring cancellation, or unknown/non-segment filename.
+    pub async fn get_file_wait(&self, filename: &str, wait: Duration) -> Option<Bytes> {
+        if let Some(bytes) = self.get_file(filename).await {
+            return Some(bytes);
+        }
+        let seg_idx = parse_segment_index(filename)?;
+        // If a newer segment of the same renditions already exists, this older
+        // one was evicted from the rewind window: waiting cannot bring it back.
+        let family = segment_family(filename);
+        {
+            let inner = self.inner.read().await;
+            let newest_same_family = inner
+                .segments
+                .iter()
+                .filter(|(name, _)| segment_family(name) == family)
+                .map(|(_, (idx, _))| *idx)
+                .max();
+            if let Some(newest) = newest_same_family {
+                if seg_idx < newest {
+                    return None;
+                }
+            }
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let notified = self.notify.notified();
+            if let Some(bytes) = self.get_file(filename).await {
+                return Some(bytes);
+            }
+            if self.cancel.is_cancelled() {
+                return None;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = self.cancel.cancelled() => return None,
+                _ = tokio::time::sleep_until(deadline) => {
+                    return self.get_file(filename).await;
+                }
+            }
+        }
+    }
+
     /// Returns `true` as soon as at least one `init*.mp4` file, at least one `.m3u8`
     /// playlist, and at least 1 completed `.m4s` segment are committed in memory.
     pub async fn is_initially_ready(&self) -> bool {
@@ -444,7 +511,8 @@ impl HlsRingBuffer {
         let threshold = max_bytes.saturating_mul(RAM_PACING_FILL_PERCENT) / 100;
         let active_idx = inner.highest_requested_seg;
 
-        // 1. Rewind-window trim behind the playhead.
+        // 1. Rewind-window trim behind the playhead, always keeping a small
+        //    minimum rewind margin (2 segments in normal mode, 1 under pressure).
         if inner.has_client_request {
             let behind_budget_pct = if inner.memory_pressure {
                 0
@@ -452,6 +520,11 @@ impl HlsRingBuffer {
                 inner.config.rewind_percent as usize
             };
             let behind_budget_bytes = max_bytes.saturating_mul(behind_budget_pct) / 100;
+            let min_keep_behind = if inner.memory_pressure {
+                1
+            } else {
+                MIN_REWIND_SEGMENTS
+            };
             while let Some((key, len)) = inner
                 .segments
                 .iter()
@@ -470,8 +543,10 @@ impl HlsRingBuffer {
                     .values()
                     .filter(|(i, _)| *i < active_idx)
                     .count();
-                let over_rewind_budget = behind_bytes > behind_budget_bytes;
-                let approaching_limit = inner.total_bytes >= threshold
+                let can_trim = behind_count > min_keep_behind;
+                let over_rewind_budget = can_trim && behind_bytes > behind_budget_bytes;
+                let approaching_limit = can_trim
+                    && inner.total_bytes >= threshold
                     && behind_bytes.saturating_sub(len) >= behind_budget_bytes;
                 let pressure_trim = inner.memory_pressure && behind_count > 1;
                 if !(over_rewind_budget || approaching_limit || pressure_trim) {
@@ -542,6 +617,15 @@ fn buffered_seconds_locked(inner: &RingInner) -> f64 {
         }
     }
     total
+}
+
+/// Returns the rendition prefix before the trailing segment number, e.g.
+/// `seg_00012.m4s` -> `seg_`, `seg_audio_0_00003.m4s` -> `seg_audio_0_`.
+fn segment_family(filename: &str) -> &str {
+    match filename.strip_suffix(".m4s") {
+        Some(stem) => stem.trim_end_matches(|c: char| c.is_ascii_digit()),
+        None => filename,
+    }
 }
 
 /// Parses trailing digits from names like `seg_00012.m4s` -> `Some(12)`.

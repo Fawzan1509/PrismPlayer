@@ -16,9 +16,21 @@ struct LiveDisplayInfo: Sendable {
         if pixelHeight >= 1400 || pixelWidth >= 2500 { return 1440 }
         return 1080
     }
+
+    /// True when the active display can show EDR/HDR content (potential or current EDR > 1.05).
+    var supportsHDR: Bool { isHDRCapable || currentEDR > 1.05 || potentialEDR > 1.05 }
+
+    /// Short gate label used by the strict native filter / hidden-stream count.
+    var displayGateLabel: String { supportsHDR ? "HDR/EDR Display" : "SDR Display" }
 }
 
 enum HardwareMonitor {
+    /// Strict native HDR gate for the active display: SDR displays hide HDR/DV streams.
+    @MainActor
+    static func displaySupportsHDR(_ info: LiveDisplayInfo) -> Bool {
+        info.supportsHDR
+    }
+
     @MainActor
     static func currentDisplayInfo(for window: NSWindow? = nil) -> LiveDisplayInfo {
         let screen = window?.screen ?? NSApp.keyWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
@@ -47,7 +59,7 @@ enum HardwareMonitor {
             refreshHz: hz,
             currentEDR: curEDR,
             potentialEDR: potEDR,
-            isHDRCapable: potEDR > 1.05,
+            isHDRCapable: potEDR > 1.05 || curEDR > 1.05,
             isNotched: isNotched,
             name: screen.localizedName
         )

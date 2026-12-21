@@ -897,6 +897,11 @@ struct SettingsView: View {
                     }
 
                     hairline
+                    toggleRow("Strict Native Filter (Hide Unsupported Streams)", subtitle: "Excludes streams with non-native codecs, 12-bit / 10-bit H.264, or HDR profiles this Mac and display cannot decode. Default ON; use Show Hidden Streams in the stream picker to override.", isOn: $appState.settings.hideUnsupportedStreams)
+                        .onChange(of: appState.settings.hideUnsupportedStreams) { _, _ in
+                            Task { await appState.saveSettings() }
+                        }
+                    hairline
                     toggleRow("Adapt to Current Window Display", subtitle: "Dynamically adjusts HDR/4K cap when moving to external monitors (keeps chip AV1 rule)", isOn: $appState.settings.hardwareAdaptDisplay)
                     hairline
                     toggleRow("Strict Hardware Codec Mode", subtitle: "Hides VC-1, XviD, DivX, and MPEG-2 streams", isOn: $appState.settings.hardwareStrictCodec)

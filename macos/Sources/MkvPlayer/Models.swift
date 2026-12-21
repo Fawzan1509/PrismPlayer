@@ -114,12 +114,14 @@ struct SessionResponse: Decodable {
 struct SessionHealthResponse: Decodable {
     let alive: Bool
     let error: String?
+    let failureKind: String?
     let playbackMode: String
     let seekOffsetSeconds: Double
     let ringStats: RingStats?
 
     enum CodingKeys: String, CodingKey {
         case alive, error
+        case failureKind = "failure_kind"
         case playbackMode = "playback_mode"
         case seekOffsetSeconds = "seek_offset_seconds"
         case ringStats = "ring_stats"
@@ -500,6 +502,7 @@ struct AppSettings: Codable {
     var hardwareAllow4kSdr: Bool = false
     var hardwareAllow4kRemux: Bool = true
     var hardwareAdaptDisplay: Bool = true
+    var hideUnsupportedStreams: Bool = true
     var preferredAudioLang: String = "eng"
     var originalAudioPreferredSubs: Bool = true
     var defaultSubtitleMode: String = "forced"
@@ -562,6 +565,7 @@ struct AppSettings: Codable {
         case hardwareAllow4kSdr = "hardware_allow_4k_sdr"
         case hardwareAllow4kRemux = "hardware_allow_4k_remux"
         case hardwareAdaptDisplay = "hardware_adapt_display"
+        case hideUnsupportedStreams = "hide_unsupported_streams"
         case preferredAudioLang = "preferred_audio_lang"
         case originalAudioPreferredSubs = "original_audio_preferred_subs"
         case defaultSubtitleMode = "default_subtitle_mode"

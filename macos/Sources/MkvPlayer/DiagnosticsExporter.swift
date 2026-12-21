@@ -123,10 +123,16 @@ enum DiagnosticsExporter {
     static func buildAndCopy(
         proxy: ProxyClient,
         player: AVPlayer,
-        metrics: AVMetricsTracker
+        metrics: AVMetricsTracker,
+        reconnectReason: String? = nil
     ) async -> Bool {
         let backend = await proxy.fetchDiagnostics()
-        let report = buildReportText(backend: backend, player: player, metrics: metrics)
+        let report = buildReportText(
+            backend: backend,
+            player: player,
+            metrics: metrics,
+            reconnectReason: reconnectReason
+        )
         let redacted = redactSecrets(report)
         NSPasteboard.general.clearContents()
         return NSPasteboard.general.setString(redacted, forType: .string)
@@ -136,7 +142,8 @@ enum DiagnosticsExporter {
     private static func buildReportText(
         backend: BackendDiagnosticsResponse?,
         player: AVPlayer,
-        metrics: AVMetricsTracker
+        metrics: AVMetricsTracker,
+        reconnectReason: String? = nil
     ) -> String {
         var lines: [String] = []
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
@@ -183,6 +190,7 @@ enum DiagnosticsExporter {
             }
         }
 
+        lines.append("Last reconnect reason: \(reconnectReason ?? "none")")
         lines.append("AVMetrics (native=\(metrics.usingNativeAVMetrics)): stalls=\(metrics.stallCount) pl_ms=\(metrics.lastPlaylistLatencyMs.map { String(format: "%.0f", $0) } ?? "n/a") seg_ms=\(metrics.lastSegmentLatencyMs.map { String(format: "%.0f", $0) } ?? "n/a")")
         for ev in metrics.recentEvents.suffix(10) {
             lines.append("  \(ev.timestamp) [\(ev.kind)] \(ev.detail)")

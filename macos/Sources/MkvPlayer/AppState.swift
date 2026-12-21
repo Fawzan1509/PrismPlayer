@@ -166,6 +166,7 @@ final class AppState: ObservableObject {
     @Published var activeHardwareProfileName: String = ""
     @Published var showHiddenStreamsByProfile: Bool = false
     @Published var hardwareCatalog: HardwareCatalogResponse?
+    private var launchGeneration: Int = 0
     @Published var duplicatesHidden: Int = 0
     @Published var streamErrors: [String] = []
     @Published var isLoadingStreams: Bool = false
@@ -256,12 +257,16 @@ final class AppState: ObservableObject {
         self.filterMaxSizeGB = formatting.defaultMaxSizeGB
         self.streamSortMode = StreamSortMode(rawValue: formatting.defaultSort) ?? .bestMatch
 
+        playerVM.isPlayerSurfaceActive = { [weak self] in
+            guard let self else { return false }
+            return self.isShowingPlayer || self.isMiniPlayerOpen
+        }
         playerVM.onRequestPlayEpisode = { [weak self] episode, detailsContext in
-            guard let self else { return }
+            guard let self, self.isShowingPlayer || self.isMiniPlayerOpen else { return }
             self.playEpisodeFromDrawer(episode: episode, currentContext: detailsContext)
         }
         playerVM.onRequestPlayFallback = { [weak self] fallback, currentContext in
-            guard let self, let url = fallback.url else { return }
+            guard let self, self.isShowingPlayer || self.isMiniPlayerOpen, let url = fallback.url else { return }
             var ctx = currentContext
             ctx.isHlsDirect = fallback.isHls
             ctx.headers = fallback.headers
@@ -499,7 +504,7 @@ final class AppState: ObservableObject {
         let displayOverride: (Int?, Bool?) = {
             guard settings.hardwareAdaptDisplay else { return (nil, nil) }
             let d = HardwareMonitor.currentDisplayInfo()
-            return (d.maxRecommendedHeight, d.isHDRCapable)
+            return (d.maxRecommendedHeight, HardwareMonitor.displaySupportsHDR(d))
         }()
         do {
             let resp = try await proxy.fetchStreams(
@@ -677,6 +682,7 @@ final class AppState: ObservableObject {
         }
 
         if let hash = candidate.infoHash, !hash.isEmpty {
+            let gen = beginLaunchIntent()
             bannerInfo = "Resolving magnet via Debrid / TorrServer…"
             Task {
                 do {
@@ -686,11 +692,16 @@ final class AppState: ObservableObject {
                         fileIdx: candidate.fileIdx,
                         sources: candidate.sources ?? []
                     )
+                    guard isLaunchIntentCurrent(gen), !Task.isCancelled else {
+                        if bannerInfo == "Resolving magnet via Debrid / TorrServer…" { bannerInfo = nil }
+                        return
+                    }
                     bannerInfo = nil
                     var ctx = context
                     ctx.isHlsDirect = resolved.url.lowercased().contains(".m3u8")
                     launchPlayer(url: resolved.url, context: ctx)
                 } catch {
+                    guard isLaunchIntentCurrent(gen) else { return }
                     bannerInfo = nil
                     bannerError = error.localizedDescription
                 }
@@ -703,14 +714,20 @@ final class AppState: ObservableObject {
         guard !trimmed.isEmpty else { return }
 
         if trimmed.lowercased().hasPrefix("magnet:") {
+            let gen = beginLaunchIntent()
             bannerInfo = "Resolving magnet link…"
             Task {
                 do {
                     let resolved = try await proxy.resolveMagnet(magnet: trimmed)
+                    guard isLaunchIntentCurrent(gen), !Task.isCancelled else {
+                        if bannerInfo == "Resolving magnet link…" { bannerInfo = nil }
+                        return
+                    }
                     bannerInfo = nil
                     let isHls = resolved.url.lowercased().contains(".m3u8")
                     launchPlayer(url: resolved.url, context: .direct(title: resolved.filename ?? "Magnet Stream", isHls: isHls))
                 } catch {
+                    guard isLaunchIntentCurrent(gen) else { return }
                     bannerInfo = nil
                     bannerError = error.localizedDescription
                 }
@@ -784,6 +801,7 @@ final class AppState: ObservableObject {
             playLocalDownload(local)
             return
         }
+        let gen = beginLaunchIntent()
         bannerInfo = "Finding best stream for \(item.name)…"
         Task {
             do {
@@ -794,8 +812,12 @@ final class AppState: ObservableObject {
                     title: item.name,
                     year: item.year.flatMap { Int($0.prefix(4)) },
                     displayMaxHeight: settings.hardwareAdaptDisplay ? live.maxRecommendedHeight : nil,
-                    displayHdr: settings.hardwareAdaptDisplay ? live.isHDRCapable : nil
+                    displayHdr: settings.hardwareAdaptDisplay ? HardwareMonitor.displaySupportsHDR(live) : nil
                 )
+                guard isLaunchIntentCurrent(gen), !Task.isCancelled else {
+                    if bannerInfo?.hasPrefix("Finding best stream") == true { bannerInfo = nil }
+                    return
+                }
                 bannerInfo = nil
                 guard !resp.streams.isEmpty else {
                     openDetails(type: item.type, id: item.id)
@@ -825,12 +847,14 @@ final class AppState: ObservableObject {
                         fileIdx: best.fileIdx,
                         sources: best.sources ?? []
                     )
+                    guard isLaunchIntentCurrent(gen), !Task.isCancelled else { return }
                     ctx.isHlsDirect = resolved.url.lowercased().contains(".m3u8")
                     launchPlayer(url: resolved.url, context: ctx)
                 } else {
                     openDetails(type: item.type, id: item.id)
                 }
             } catch {
+                guard isLaunchIntentCurrent(gen) else { return }
                 bannerInfo = nil
                 bannerError = error.localizedDescription
             }
@@ -889,10 +913,15 @@ final class AppState: ObservableObject {
         guard let imdbId = currentContext.imdbId else { return }
         selectedEpisode = episode
         selectedSeason = episode.season
+        let gen = beginLaunchIntent()
         bannerInfo = "Finding streams for S\(episode.season)E\(episode.episode)…"
         Task {
             do {
                 let resp = try await proxy.fetchStreams(type: "series", imdbId: imdbId, season: episode.season, episode: episode.episode)
+                guard isLaunchIntentCurrent(gen), !Task.isCancelled else {
+                    if bannerInfo?.hasPrefix("Finding streams for") == true { bannerInfo = nil }
+                    return
+                }
                 bannerInfo = nil
                 guard let first = resp.streams.first(where: { $0.url != nil }) else {
                     bannerError = "No directly playable streams found for S\(episode.season)E\(episode.episode)."
@@ -907,13 +936,30 @@ final class AppState: ObservableObject {
                 ctx.initialSeekSeconds = 0
                 launchPlayer(url: first.url!, context: ctx)
             } catch {
+                guard isLaunchIntentCurrent(gen) else { return }
                 bannerInfo = nil
                 bannerError = error.localizedDescription
             }
         }
     }
 
+    /// Invalidates pending async launch work (magnet resolve, Instant Play, episode drawer).
+    @discardableResult
+    private func beginLaunchIntent() -> Int {
+        launchGeneration += 1
+        return launchGeneration
+    }
+
+    private func isLaunchIntentCurrent(_ gen: Int) -> Bool {
+        gen == launchGeneration
+    }
+
     private func launchPlayer(url: String, context: PlaybackContext) {
+        // Ignore duplicate taps on the same entry while its session is still starting.
+        if isShowingPlayer && playerVM.isLoading && playerVM.urlInput == url {
+            return
+        }
+        launchGeneration += 1
         miniPlayer.close()
         isMiniPlayerOpen = false
         isShowingPlayer = true
@@ -922,7 +968,8 @@ final class AppState: ObservableObject {
     }
 
     func closePlayerOverlay() {
-        playerVM.stopAndClear()
+        launchGeneration += 1
+        playerVM.dismissPlayer()
         miniPlayer.close()
         isMiniPlayerOpen = false
         isShowingPlayer = false
@@ -1315,7 +1362,7 @@ final class AppState: ObservableObject {
         let displayOverride: (Int?, Bool?) = {
             guard settings.hardwareAdaptDisplay else { return (nil, nil) }
             let d = HardwareMonitor.currentDisplayInfo()
-            return (d.maxRecommendedHeight, d.isHDRCapable)
+            return (d.maxRecommendedHeight, HardwareMonitor.displaySupportsHDR(d))
         }()
         let year = releaseYear(details.year)
         let total = ordered.count

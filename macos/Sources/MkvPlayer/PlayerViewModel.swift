@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Combine
 import Foundation
+import MkvPlayerCore
 import UniformTypeIdentifiers
 
 /// Lightweight isolated clock updated at 4 Hz (`0.25s`) so the scrubber and time labels
@@ -126,6 +127,8 @@ final class PlayerViewModel: ObservableObject {
     var onRequestClose: (() -> Void)?
     var onRequestMiniPlayer: (() -> Void)?
     var onSettingsChanged: ((AppSettings) -> Void)?
+    /// True while the main player overlay or mini player is on screen.
+    var isPlayerSurfaceActive: (() -> Bool)?
 
     let player = AVPlayer()
     let nowPlaying = NowPlayingManager()
@@ -146,6 +149,9 @@ final class PlayerViewModel: ObservableObject {
     private var lastScrobblePercent: Double = -1
     private var currentSourceURL: String = ""
     private var attemptedFallbackURLs = Set<String>()
+    private var launchGate = PlaybackLaunchGate()
+    private var playbackTask: Task<Void, Never>?
+    private var metadataTasks: [Task<Void, Never>] = []
     private var p2pPollTask: Task<Void, Never>?
     private var pendingSeekTask: Task<Void, Never>?
     private var activeSeekTask: Task<Void, Never>?
@@ -153,6 +159,11 @@ final class PlayerViewModel: ObservableObject {
     private var nextEpisodePrewarmTask: Task<Void, Never>?
     private var prewarmedTorrentActive = false
     private var recoveryRetriesUsed: Int = 0
+    private var recoveryInFlight = false
+    private var recoveryTask: Task<Void, Never>?
+    private var stallDebounceTask: Task<Void, Never>?
+    private var healthyPlayingSince: Date?
+    @Published var lastReconnectReason: String?
     private var belowRequiredSince: Date?
     private var streamingActivity: NSObjectProtocol?
     private var pausedByAirPodsDisconnectAt: Date?
@@ -308,7 +319,39 @@ final class PlayerViewModel: ObservableObject {
         startStream(trimmed, context: .direct(title: URL(string: trimmed)?.lastPathComponent ?? "Stream", isHls: trimmed.lowercased().contains(".m3u8")))
     }
 
+    /// Monotonic generation of the current playback launch (used by tests/diagnostics).
+    var playbackGeneration: Int { launchGate.currentGeneration }
+
+    /// True only while the launch is newest, its task is not cancelled, and the player surface is active.
+    private func isPlaybackStillWanted(generation: Int) -> Bool {
+        let overlayActive = isPlayerSurfaceActive?() ?? true
+        return launchGate.isCurrent(generation: generation, cancelled: Task.isCancelled, overlayActive: overlayActive)
+    }
+
+    /// Invalidates every pending playback task/probe/session resolve.
+    private func cancelPendingPlaybackLaunch() {
+        launchGate.invalidate()
+        playbackTask?.cancel()
+        playbackTask = nil
+        metadataTasks.forEach { $0.cancel() }
+        metadataTasks.removeAll()
+        addonSubtitleSearchPending = false
+    }
+
     func startStream(_ rawURL: String, context: PlaybackContext = .direct(), dvP7Convert: Bool = false) {
+        let generation = launchGate.beginLaunch()
+        playbackTask?.cancel()
+        playbackTask = nil
+        metadataTasks.forEach { $0.cancel() }
+        metadataTasks.removeAll()
+        // Tear down any previous item/session so a stale launch can never leave audio alive.
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        itemCancellables.removeAll()
+        if let oldID = session?.sessionId {
+            session = nil
+            Task { await proxy.deleteSession(sessionId: oldID) }
+        }
         self.context = context
         self.currentSourceURL = rawURL
         errorMessage = nil
@@ -337,6 +380,13 @@ final class PlayerViewModel: ObservableObject {
         playbackRate = 1.0
         attemptedFallbackURLs.insert(rawURL)
         recoveryRetriesUsed = 0
+        cancelStallDebounce()
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        recoveryInFlight = false
+        healthyPlayingSince = nil
+        lastReconnectReason = nil
+        statsModel.lastReconnectReason = nil
         belowRequiredSince = nil
         bitrateWarning = nil
         cancelNextEpisodePrewarm()
@@ -362,55 +412,86 @@ final class PlayerViewModel: ObservableObject {
                 errorMessage = "Invalid HLS URL."
                 return
             }
+            guard isPlaybackStillWanted(generation: generation) else { return }
             session = nil
             seekOffsetSeconds = 0
             duration = 0
             currentTime = 0
-            playAVPlayerURL(finalURL, autoPlay: true)
-            statusMessage = nil
-            isLoading = false
-            loadMetadataExtras(for: context)
+            if playAVPlayerURL(finalURL, autoPlay: true, generation: generation) {
+                statusMessage = nil
+                isLoading = false
+                loadMetadataExtras(for: context, generation: generation)
+            } else {
+                statusMessage = nil
+                isLoading = false
+            }
             return
         }
 
         statusMessage = "Probing stream…"
-        Task {
+        playbackTask = Task { [weak self] in
+            guard let self else { return }
             do {
-                let h = try await proxy.ensureRunning()
-                health = h
+                let h = try await self.proxy.ensureRunning()
+                guard self.isPlaybackStillWanted(generation: generation) else {
+                    if generation == self.launchGate.currentGeneration {
+                        self.isLoading = false
+                        self.statusMessage = nil
+                    }
+                    return
+                }
+                self.health = h
                 guard h.ffmpegAvailable && h.ffprobeAvailable else {
                     throw ProxyClientError.proxyUnavailable(
                         "ffmpeg/ffprobe are required. Install them with: brew install ffmpeg"
                     )
                 }
 
-                statusMessage = "Starting fMP4 HLS remux…"
-                let newSession = try await proxy.createSession(
+                self.statusMessage = "Starting fMP4 HLS remux…"
+                let newSession = try await self.proxy.createSession(
                     streamURL: rawURL,
                     headers: context.headers,
                     seekSeconds: context.initialSeekSeconds,
                     dvP7Convert: dvP7Convert,
-                    audioFallback: settings.audioFallback,
-                    nightMode: nightMode,
-                    preferredAudioLang: settings.preferredAudioLang
+                    audioFallback: self.settings.audioFallback,
+                    nightMode: self.nightMode,
+                    preferredAudioLang: self.settings.preferredAudioLang
                 )
-                applySession(newSession, autoPlay: true)
-                statusMessage = nil
-                isLoading = false
-                loadMetadataExtras(for: context)
-                sendScrobble(action: "start")
+                guard self.isPlaybackStillWanted(generation: generation) else {
+                    // Stale launch (early exit / newer tap): delete the orphaned proxy session.
+                    await self.proxy.deleteSession(sessionId: newSession.sessionId)
+                    if generation == self.launchGate.currentGeneration {
+                        self.isLoading = false
+                        self.statusMessage = nil
+                    }
+                    return
+                }
+                guard self.applySession(newSession, autoPlay: true, generation: generation) else {
+                    if self.session?.sessionId == newSession.sessionId { self.session = nil }
+                    await self.proxy.deleteSession(sessionId: newSession.sessionId)
+                    if generation == self.launchGate.currentGeneration {
+                        self.isLoading = false
+                        self.statusMessage = nil
+                    }
+                    return
+                }
+                self.statusMessage = nil
+                self.isLoading = false
+                self.loadMetadataExtras(for: context, generation: generation)
+                self.sendScrobble(action: "start")
             } catch {
-                isLoading = false
-                statusMessage = nil
-                handleStreamFailure(error.localizedDescription)
+                guard generation == self.launchGate.currentGeneration else { return }
+                self.isLoading = false
+                self.statusMessage = nil
+                self.handleStreamFailure(error.localizedDescription)
             }
         }
     }
 
-    private func loadMetadataExtras(for ctx: PlaybackContext) {
+    private func loadMetadataExtras(for ctx: PlaybackContext, generation: Int) {
         if let imdbId = ctx.imdbId, !imdbId.isEmpty {
             addonSubtitleSearchPending = true
-            Task { [weak self] in
+            let skipTask = Task { [weak self] in
                 guard let self else { return }
                 let remote = await self.proxy.fetchSkipSegments(
                     imdbId: imdbId,
@@ -418,6 +499,7 @@ final class PlayerViewModel: ObservableObject {
                     season: ctx.season,
                     episode: ctx.episode
                 )
+                guard self.isPlaybackStillWanted(generation: generation) else { return }
                 if !remote.isEmpty {
                     self.skipSegments = remote
                 } else if !self.chapters.isEmpty {
@@ -425,14 +507,17 @@ final class PlayerViewModel: ObservableObject {
                     self.skipSegments = Self.chaptersToSkipSegments(self.chapters)
                 }
             }
-            Task { [weak self] in
+            metadataTasks.append(skipTask)
+            let subTask = Task { [weak self] in
                 guard let self else { return }
-                self.addonSubtitles = (try? await self.proxy.searchAddonSubtitles(
+                let fetched = (try? await self.proxy.searchAddonSubtitles(
                     type: ctx.mediaType,
                     imdbId: imdbId,
                     season: ctx.season,
                     episode: ctx.episode
                 )) ?? []
+                guard self.isPlaybackStillWanted(generation: generation) else { return }
+                self.addonSubtitles = fetched
                 self.addonSubtitleSearchPending = false
                 self.applyDefaultSubtitleIfNeeded()
                 // Note when MKV only ships bitmap PGS/VobSub subtitles and suggest external addon subs.
@@ -443,6 +528,7 @@ final class PlayerViewModel: ObservableObject {
                     self.showHudToast("PGS/VobSub only — external subtitles loaded in menu")
                 }
             }
+            metadataTasks.append(subTask)
         } else {
             addonSubtitleSearchPending = false
             applyDefaultSubtitleIfNeeded()
@@ -527,6 +613,7 @@ final class PlayerViewModel: ObservableObject {
         let wasPlaying = isPlaying || player.timeControlStatus == .playing
         isSeeking = true
         statusMessage = nightMode ? "Enabling Night Mode (DRC)…" : "Restoring original audio…"
+        let gen = launchGate.currentGeneration
 
         Task {
             do {
@@ -538,13 +625,15 @@ final class PlayerViewModel: ObservableObject {
                     nightMode: nightMode,
                     audioOffsetMs: audioOffsetMs
                 )
-                applySession(updated, autoPlay: wasPlaying)
-                statusMessage = nil
-                isSeeking = false
+                guard self.isPlaybackStillWanted(generation: gen) else { return }
+                self.applySession(updated, autoPlay: wasPlaying, generation: gen)
+                self.statusMessage = nil
+                self.isSeeking = false
             } catch {
-                isSeeking = false
-                statusMessage = nil
-                errorMessage = error.localizedDescription
+                guard self.launchGate.currentGeneration == gen else { return }
+                self.isSeeking = false
+                self.statusMessage = nil
+                self.errorMessage = error.localizedDescription
             }
         }
     }
@@ -559,6 +648,7 @@ final class PlayerViewModel: ObservableObject {
         let wasPlaying = isPlaying || player.timeControlStatus == .playing
         isSeeking = true
         statusMessage = clamped == 0 ? "Resetting audio sync…" : "Adjusting audio sync (\(clamped > 0 ? "+" : "")\(clamped) ms)…"
+        let gen = launchGate.currentGeneration
 
         Task {
             do {
@@ -570,13 +660,15 @@ final class PlayerViewModel: ObservableObject {
                     nightMode: nightMode,
                     audioOffsetMs: clamped
                 )
-                applySession(updated, autoPlay: wasPlaying)
-                statusMessage = nil
-                isSeeking = false
+                guard self.isPlaybackStillWanted(generation: gen) else { return }
+                self.applySession(updated, autoPlay: wasPlaying, generation: gen)
+                self.statusMessage = nil
+                self.isSeeking = false
             } catch {
-                isSeeking = false
-                statusMessage = nil
-                errorMessage = error.localizedDescription
+                guard self.launchGate.currentGeneration == gen else { return }
+                self.isSeeking = false
+                self.statusMessage = nil
+                self.errorMessage = error.localizedDescription
             }
         }
     }
@@ -858,6 +950,7 @@ final class PlayerViewModel: ObservableObject {
         errorMessage = nil
         currentTime = clamped
 
+        let gen = launchGate.currentGeneration
         activeSeekTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -870,6 +963,7 @@ final class PlayerViewModel: ObservableObject {
                     audioOffsetMs: self.audioOffsetMs
                 )
                 if Task.isCancelled { return }
+                guard self.isPlaybackStillWanted(generation: gen) else { return }
                 if updated.reusedBuffer == true {
                     let local = max(0, clamped - updated.seekOffsetSeconds)
                     _ = await self.player.seek(
@@ -877,14 +971,17 @@ final class PlayerViewModel: ObservableObject {
                         toleranceBefore: .zero,
                         toleranceAfter: .zero
                     )
+                    guard self.isPlaybackStillWanted(generation: gen) else { return }
                     self.session = updated
                 } else {
-                    self.applySession(updated, autoPlay: wasPlaying)
+                    self.applySession(updated, autoPlay: wasPlaying, generation: gen)
                 }
+                guard self.isPlaybackStillWanted(generation: gen) else { return }
                 self.statusMessage = nil
                 self.isSeeking = false
             } catch {
                 if Task.isCancelled { return }
+                guard self.launchGate.currentGeneration == gen else { return }
                 self.isSeeking = false
                 self.statusMessage = nil
                 self.errorMessage = error.localizedDescription
@@ -900,6 +997,7 @@ final class PlayerViewModel: ObservableObject {
         isSeeking = true
         statusMessage = "Switching audio track…"
         errorMessage = nil
+        let gen = launchGate.currentGeneration
 
         Task {
             do {
@@ -909,13 +1007,15 @@ final class PlayerViewModel: ObservableObject {
                     audioStreamIndex: streamIndex,
                     dvP7Convert: currentSession.dvP7Convert
                 )
-                applySession(updated, autoPlay: wasPlaying)
-                statusMessage = nil
-                isSeeking = false
+                guard self.isPlaybackStillWanted(generation: gen) else { return }
+                self.applySession(updated, autoPlay: wasPlaying, generation: gen)
+                self.statusMessage = nil
+                self.isSeeking = false
             } catch {
-                isSeeking = false
-                statusMessage = nil
-                errorMessage = error.localizedDescription
+                guard self.launchGate.currentGeneration == gen else { return }
+                self.isSeeking = false
+                self.statusMessage = nil
+                self.errorMessage = error.localizedDescription
             }
         }
     }
@@ -927,6 +1027,7 @@ final class PlayerViewModel: ObservableObject {
         let wasPlaying = isPlaying || player.timeControlStatus == .playing
         isSeeking = true
         statusMessage = nextValue ? "Converting DV P7 → P8.1…" : "Switching to HDR10 base layer…"
+        let gen = launchGate.currentGeneration
 
         Task {
             do {
@@ -936,13 +1037,15 @@ final class PlayerViewModel: ObservableObject {
                     audioStreamIndex: selectedAudioIndex,
                     dvP7Convert: nextValue
                 )
-                applySession(updated, autoPlay: wasPlaying)
-                statusMessage = nil
-                isSeeking = false
+                guard self.isPlaybackStillWanted(generation: gen) else { return }
+                self.applySession(updated, autoPlay: wasPlaying, generation: gen)
+                self.statusMessage = nil
+                self.isSeeking = false
             } catch {
-                isSeeking = false
-                statusMessage = nil
-                errorMessage = error.localizedDescription
+                guard self.launchGate.currentGeneration == gen else { return }
+                self.isSeeking = false
+                self.statusMessage = nil
+                self.errorMessage = error.localizedDescription
             }
         }
     }
@@ -1184,6 +1287,10 @@ final class PlayerViewModel: ObservableObject {
     // MARK: - Teardown & Progress
 
     func stopAndClear() {
+        // Invalidate first so no in-flight probe/session/AVPlayerItem prep can attach audio.
+        cancelPendingPlaybackLaunch()
+        isLoading = false
+        isSeeking = false
         sendScrobble(action: "stop")
         saveWatchProgress(force: true)
         endSpeedBoost2x()
@@ -1227,6 +1334,13 @@ final class PlayerViewModel: ObservableObject {
         bitrateWarning = nil
         belowRequiredSince = nil
         recoveryRetriesUsed = 0
+        cancelStallDebounce()
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        recoveryInFlight = false
+        healthyPlayingSince = nil
+        lastReconnectReason = nil
+        statsModel.lastReconnectReason = nil
         p2pStats = nil
         playbackClock.currentTime = 0
         playbackClock.duration = 0
@@ -1239,21 +1353,45 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
+    /// Explicit dismiss used by the player overlay close / Esc path.
+    func dismissPlayer() {
+        stopAndClear()
+    }
+
+    /// Explicit stop alias for callers that only need to halt playback.
+    func stop() {
+        stopAndClear()
+    }
+
+    /// Called from PlayerOverlayView.onDisappear. Keeps audio alive only when the
+    /// mini player took over; otherwise tears down any pending launch immediately.
+    func handlePlayerViewDisappear() {
+        if let active = isPlayerSurfaceActive, active() { return }
+        stopAndClear()
+    }
+
     func switchToFallbackStream(_ candidate: StreamCandidate) {
         let resumeAt = currentTime
         showStreamsDrawer = false
         var ctx = context
         ctx.initialSeekSeconds = resumeAt
+        let gen = launchGate.currentGeneration
         if let oldID = session?.sessionId {
             session = nil
             Task {
                 await proxy.deleteSession(sessionId: oldID)
                 await proxy.dropActiveTorrent()
+                guard self.launchGate.currentGeneration == gen,
+                      (self.isPlayerSurfaceActive?() ?? true),
+                      !Task.isCancelled else { return }
                 self.onRequestPlayFallback?(candidate, ctx)
             }
         } else {
             Task {
                 await proxy.dropActiveTorrent()
+                guard self.launchGate.currentGeneration == gen,
+                      (self.isPlayerSurfaceActive?() ?? true),
+                      !Task.isCancelled else { return }
                 self.onRequestPlayFallback?(candidate, ctx)
             }
         }
@@ -1378,6 +1516,13 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func shutdownSync() {
+        cancelPendingPlaybackLaunch()
+        cancelStallDebounce()
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        recoveryInFlight = false
+        isLoading = false
+        isSeeking = false
         p2pTelemetry.stop()
         p2pPollTask?.cancel()
         p2pPollTask = nil
@@ -1391,6 +1536,7 @@ final class PlayerViewModel: ObservableObject {
         hudModel.teardown()
         displayRefreshManager.restoreOriginalMode()
         player.pause()
+        player.replaceCurrentItem(with: nil)
         if let obs = timeObserver {
             player.removeTimeObserver(obs)
             timeObserver = nil
@@ -1411,7 +1557,13 @@ final class PlayerViewModel: ObservableObject {
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
 
-    private func applySession(_ newSession: SessionResponse, autoPlay: Bool) {
+    @discardableResult
+    private func applySession(_ newSession: SessionResponse, autoPlay: Bool, generation: Int) -> Bool {
+        // Never attach or start audio for a stale generation / closed player surface.
+        guard isPlaybackStillWanted(generation: generation) else { return false }
+        cancelStallDebounce()
+        recoveryInFlight = false
+        healthyPlayingSince = nil
         session = newSession
         selectedAudioIndex = newSession.selectedAudioStreamIndex
         seekOffsetSeconds = newSession.seekOffsetSeconds
@@ -1428,9 +1580,16 @@ final class PlayerViewModel: ObservableObject {
 
         guard let playlistURL = URL(string: newSession.playlistUrl) else {
             errorMessage = "Proxy returned an invalid playlist URL."
-            return
+            return false
         }
-        playAVPlayerURL(playlistURL, autoPlay: autoPlay)
+        guard playAVPlayerURL(playlistURL, autoPlay: autoPlay, generation: generation) else {
+            return false
+        }
+        guard isPlaybackStillWanted(generation: generation) else {
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            return false
+        }
         startSessionHealthWatchdog(sessionId: newSession.sessionId)
         if showStatsForNerds {
             statsModel.start(
@@ -1446,6 +1605,7 @@ final class PlayerViewModel: ObservableObject {
                 }
             )
         }
+        return true
     }
 
     func copyDiagnostics() {
@@ -1454,7 +1614,8 @@ final class PlayerViewModel: ObservableObject {
             let ok = await DiagnosticsExporter.buildAndCopy(
                 proxy: self.proxy,
                 player: self.player,
-                metrics: self.metricsTracker
+                metrics: self.metricsTracker,
+                reconnectReason: self.lastReconnectReason
             )
             self.showHudToast(ok ? "Copied diagnostics to clipboard" : "Failed to copy diagnostics")
         }
@@ -1515,25 +1676,65 @@ final class PlayerViewModel: ObservableObject {
                 else { continue }
 
                 if let h = await self.proxy.fetchSessionHealth(sessionId: sessionId), !h.alive {
-                    await self.attemptCrashRecovery(sessionId: sessionId, reason: h.error)
+                    let reason = h.error ?? h.failureKind ?? "ffmpeg exited unexpectedly"
+                    self.scheduleRecovery(sessionId: sessionId, reason: reason, delayMs: 800)
                     return
                 }
             }
         }
     }
 
-    private func attemptCrashRecovery(sessionId: String, reason: String?) async {
+    /// Single-flight debounced recovery entry point. All triggers (health
+    /// watchdog, debounced stall, AVPlayerItem failure) funnel through here so a
+    /// reconnect can never spawn duplicate ffmpeg processes or items.
+    private func scheduleRecovery(sessionId: String, reason: String, delayMs: UInt64 = 800) {
+        guard !recoveryInFlight else { return }
+        guard session?.sessionId == sessionId else { return }
         guard recoveryRetriesUsed < 2 else {
-            handleStreamFailure(reason ?? "Stream process exited unexpectedly.")
+            abandonSession(sessionId: sessionId)
+            handleStreamFailure(reason)
+            return
+        }
+        recoveryInFlight = true
+        cancelStallDebounce()
+        lastReconnectReason = reason
+        statsModel.lastReconnectReason = reason
+        NSLog("[Recovery] scheduled in %llu ms: %@", delayMs, reason)
+        let gen = launchGate.currentGeneration
+        recoveryTask?.cancel()
+        recoveryTask = Task { [weak self] in
+            guard let self else { return }
+            if delayMs > 0 {
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            }
+            if Task.isCancelled {
+                self.recoveryInFlight = false
+                return
+            }
+            await self.performRecovery(sessionId: sessionId, reason: reason, generation: gen)
+        }
+    }
+
+    private func performRecovery(sessionId: String, reason: String, generation: Int) async {
+        guard self.session?.sessionId == sessionId,
+              self.isPlaybackStillWanted(generation: generation),
+              !self.isSeeking,
+              !self.isLoading
+        else {
+            self.recoveryInFlight = false
+            return
+        }
+        guard recoveryRetriesUsed < 2 else {
+            self.recoveryInFlight = false
+            handleStreamFailure(reason)
             return
         }
         recoveryRetriesUsed += 1
-        let backoffMs = UInt64(800 * recoveryRetriesUsed)
+        let attempt = recoveryRetriesUsed
         let resumeAt = currentTime
         let wasPlaying = isPlaying || player.timeControlStatus == .playing
-        showHudToast("Reconnecting stream… (attempt \(recoveryRetriesUsed)/2)")
-        try? await Task.sleep(nanoseconds: backoffMs * 1_000_000)
-        if Task.isCancelled || session?.sessionId != sessionId { return }
+        showHudToast("Reconnecting stream… (attempt \(attempt)/2)")
+        NSLog("[Recovery] attempt %d/2 at %.2fs: %@", attempt, resumeAt, reason)
 
         do {
             let updated = try await proxy.seek(
@@ -1544,13 +1745,103 @@ final class PlayerViewModel: ObservableObject {
                 nightMode: nightMode,
                 audioOffsetMs: audioOffsetMs
             )
-            applySession(updated, autoPlay: wasPlaying)
-        } catch {
-            if recoveryRetriesUsed < 2 {
-                await attemptCrashRecovery(sessionId: sessionId, reason: error.localizedDescription)
-            } else {
-                handleStreamFailure(error.localizedDescription)
+            guard self.isPlaybackStillWanted(generation: generation),
+                  self.session?.sessionId == sessionId
+            else {
+                self.recoveryInFlight = false
+                return
             }
+            self.recoveryInFlight = false
+            self.applySession(updated, autoPlay: wasPlaying, generation: generation)
+        } catch {
+            self.recoveryInFlight = false
+            let detail = "\(reason) | recovery failed: \(error.localizedDescription)"
+            if attempt < 2 {
+                let backoffMs = UInt64(800 * attempt)
+                try? await Task.sleep(nanoseconds: backoffMs * 1_000_000)
+                if !Task.isCancelled {
+                    scheduleRecovery(sessionId: sessionId, reason: detail, delayMs: 0)
+                }
+            } else {
+                self.abandonSession(sessionId: sessionId)
+                handleStreamFailure(detail)
+            }
+        }
+    }
+
+    /// Tears down a failed remux session so no ffmpeg child process or audio
+    /// pipeline stays alive after reconnect retries are exhausted.
+    private func abandonSession(sessionId: String) {
+        if session?.sessionId == sessionId { session = nil }
+        Task { await proxy.deleteSession(sessionId: sessionId) }
+    }
+
+    /// Handles AVPlayer item failures: for remux sessions, retry via the single-flight
+    /// recovery path while attempts remain; otherwise surface the error.
+    private func handleAVPlayerFailure(detail: String, generation: Int) {
+        guard isPlaybackStillWanted(generation: generation) else { return }
+        NSLog("[AVPlayer] failure: %@", detail)
+        guard let currentSession = session, currentSession.playbackMode != "direct" else {
+            errorMessage = detail
+            return
+        }
+        if recoveryRetriesUsed >= 2 {
+            abandonSession(sessionId: currentSession.sessionId)
+            errorMessage = detail
+            return
+        }
+        errorMessage = nil
+        scheduleRecovery(
+            sessionId: currentSession.sessionId,
+            reason: "AVPlayerItemFailedToPlayToEndTime: \(detail)",
+            delayMs: 1000
+        )
+    }
+
+    private func cancelStallDebounce() {
+        stallDebounceTask?.cancel()
+        stallDebounceTask = nil
+    }
+
+    /// Debounces brief AVPlayer buffering dips. Only after 12s of continuous
+    /// waiting do we check the remux health; a live ffmpeg is left alone instead
+    /// of tearing down a healthy session.
+    private func beginStallDebounce(generation: Int) {
+        guard stallDebounceTask == nil else { return }
+        guard let currentSession = session, currentSession.playbackMode != "direct" else { return }
+        let sessionId = currentSession.sessionId
+        stallDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            await self.handleDebouncedStall(generation: generation, sessionId: sessionId)
+        }
+    }
+
+    private func handleDebouncedStall(generation: Int, sessionId: String) async {
+        stallDebounceTask = nil
+        guard self.session?.sessionId == sessionId,
+              self.isPlaybackStillWanted(generation: generation),
+              !self.isSeeking,
+              !self.isLoading,
+              self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        else { return }
+        let health = await self.proxy.fetchSessionHealth(sessionId: sessionId)
+        guard self.session?.sessionId == sessionId,
+              self.isPlaybackStillWanted(generation: generation),
+              self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        else { return }
+        if let health, !health.alive {
+            let reason = health.error ?? health.failureKind ?? "ffmpeg exited unexpectedly"
+            scheduleRecovery(
+                sessionId: sessionId,
+                reason: "buffer underrun after ffmpeg failure: \(reason)",
+                delayMs: 600
+            )
+        } else {
+            // Brief AVPlayer stall with a live remux: let AVPlayer's own buffer
+            // recovery work; only re-check later if the stall continues.
+            NSLog("[Stall] AVPlayer waiting 12s with remux alive — no reconnect")
+            self.beginStallDebounce(generation: generation)
         }
     }
 
@@ -1600,7 +1891,9 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
-    private func playAVPlayerURL(_ url: URL, autoPlay: Bool) {
+    @discardableResult
+    private func playAVPlayerURL(_ url: URL, autoPlay: Bool, generation: Int) -> Bool {
+        guard isPlaybackStillWanted(generation: generation) else { return false }
         itemCancellables.removeAll()
         let item = AVPlayerItem(url: url)
         item.preferredForwardBufferDuration = Double(max(15, settings.avplayerForwardBufferSec))
@@ -1610,6 +1903,7 @@ final class PlayerViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak item] status in
                 guard let self, let item else { return }
+                guard self.isPlaybackStillWanted(generation: generation) else { return }
                 switch status {
                 case .readyToPlay:
                     let d = item.duration.seconds
@@ -1619,27 +1913,61 @@ final class PlayerViewModel: ObservableObject {
                 case .failed:
                     let baseErr = item.error as NSError?
                     let logComment = item.errorLog()?.events.last?.errorComment
-                    let detail = [
+                    let detailParts = [
                         baseErr?.localizedDescription,
                         baseErr?.localizedFailureReason,
                         logComment,
                     ]
                     .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
-                    .joined(separator: " — ")
+                    let detail = detailParts.isEmpty ? "AVPlayer failed to load the HLS stream." : detailParts.joined(separator: " — ")
                     let codeNote = baseErr.map { " (\($0.domain) \($0.code))" } ?? ""
-                    self.errorMessage = (detail.isEmpty ? "AVPlayer failed to load the HLS stream." : detail) + codeNote
+                    self.handleAVPlayerFailure(detail: detail + codeNote, generation: generation)
                 default:
                     break
                 }
             }
             .store(in: &itemCancellables)
 
+        // Mid-stream segment/HTTP failure: log the exact reason and use the same
+        // debounced single-flight recovery path as the health watchdog.
+        NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] note in
+                guard let self, let item else { return }
+                guard self.isPlaybackStillWanted(generation: generation) else { return }
+                let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+                let logComment = item.errorLog()?.events.last?.errorComment
+                let parts = [
+                    err?.localizedDescription,
+                    err.map { "(\($0.domain) \($0.code))" },
+                    logComment,
+                ]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                let detail = parts.isEmpty ? "Playback failed mid-stream (HTTP/segment error)" : parts.joined(separator: " — ")
+                self.handleAVPlayerFailure(detail: detail, generation: generation)
+            }
+            .store(in: &itemCancellables)
+
+        // Final gate before attaching the item to AVPlayer.
+        guard isPlaybackStillWanted(generation: generation) else {
+            itemCancellables.removeAll()
+            return false
+        }
         player.replaceCurrentItem(with: item)
         metricsTracker.attach(to: item)
         if autoPlay {
+            // Final gate before play(): abort if the launch went stale.
+            guard isPlaybackStillWanted(generation: generation) else {
+                player.pause()
+                player.replaceCurrentItem(with: nil)
+                itemCancellables.removeAll()
+                return false
+            }
             player.play()
         }
+        return true
     }
 
     private func setupPlayerObservers() {
@@ -1657,6 +1985,20 @@ final class PlayerViewModel: ObservableObject {
                     let stalls = ev?.numberOfStalls ?? 0
                     let dropped = ev?.numberOfDroppedVideoFrames ?? 0
                     NSLog("[AVPlayer] waiting reason=%@ t=%.2fs stalls=%d dropped=%d", reason, self.currentTime, stalls, dropped)
+                    self.healthyPlayingSince = nil
+                    self.beginStallDebounce(generation: self.launchGate.currentGeneration)
+                } else {
+                    self.cancelStallDebounce()
+                    if playing {
+                        if self.healthyPlayingSince == nil { self.healthyPlayingSince = Date() }
+                        if let since = self.healthyPlayingSince,
+                           Date().timeIntervalSince(since) >= 120,
+                           self.recoveryRetriesUsed > 0 {
+                            self.recoveryRetriesUsed = 0
+                        }
+                    } else {
+                        self.healthyPlayingSince = nil
+                    }
                 }
             }
             .store(in: &cancellables)

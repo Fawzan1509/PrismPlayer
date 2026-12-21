@@ -494,9 +494,9 @@ impl SessionManager {
         };
 
         let startup_timeout = if crate::debrid::is_torrserver_stream_url(&url) {
-            Duration::from_secs(45)
+            Duration::from_secs(75)
         } else {
-            Duration::from_secs(20)
+            Duration::from_secs(30)
         };
         if let Err(err) = wait_for_initial_hls_ring(&ring, &mut proc, startup_timeout).await {
             proc.kill_all().await;
@@ -570,18 +570,25 @@ impl SessionManager {
     ) -> Result<crate::diagnostics::SessionHealthResponse, ApiError> {
         let arc = self.find_session(session_id).await?;
         let mut guard = arc.lock().await;
-        let (alive, error) = if let Some(ref mut proc) = guard.process {
+        let (alive, error, failure_kind) = if let Some(ref mut proc) = guard.process {
             match proc.try_exit_code() {
-                Some(status) if !status.success() => (
-                    false,
-                    proc.try_exit_status()
-                        .or_else(|| Some(format!("ffmpeg exited with {status}"))),
-                ),
-                Some(_) => (true, None), // clean EOF finish
-                None => (true, None),
+                Some(status) if !status.success() => {
+                    // `try_exit_code` already reaped the child, so read the stderr
+                    // tail directly and classify the exact failure reason.
+                    let tail = proc.read_stderr_tail(500);
+                    let kind = crate::diagnostics::classify_ffmpeg_failure(status.code(), &tail);
+                    let detail = if tail.is_empty() {
+                        format!("ffmpeg exited with {status}")
+                    } else {
+                        format!("ffmpeg exited with {status}: {tail}")
+                    };
+                    (false, Some(format!("{kind} — {detail}")), Some(kind))
+                }
+                Some(_) => (true, None, None), // clean EOF finish
+                None => (true, None, None),
             }
         } else {
-            (true, None) // direct play bypass
+            (true, None, None) // direct play bypass
         };
         let ring_stats = match guard.active_ring() {
             Some(r) => Some(r.stats().await),
@@ -590,6 +597,7 @@ impl SessionManager {
         Ok(crate::diagnostics::SessionHealthResponse {
             alive,
             error,
+            failure_kind,
             playback_mode: guard.playback_mode.as_str().to_string(),
             seek_offset_seconds: guard.seek_offset_seconds,
             ring_stats,
@@ -780,9 +788,9 @@ impl SessionManager {
         )?;
 
         let startup_timeout = if crate::debrid::is_torrserver_stream_url(&url) {
-            Duration::from_secs(45)
+            Duration::from_secs(75)
         } else {
-            Duration::from_secs(20)
+            Duration::from_secs(30)
         };
         if let Err(err) =
             wait_for_initial_hls_ring(&new_ring, &mut new_proc, startup_timeout).await
@@ -874,11 +882,25 @@ impl SessionManager {
             .clone())
     }
 
+    #[allow(dead_code)]
     pub async fn get_hls_bytes(
         &self,
         session_id: &str,
         generation: Option<u64>,
         filename: &str,
+    ) -> Result<Bytes, ApiError> {
+        self.get_hls_bytes_wait(session_id, generation, filename, Duration::ZERO)
+            .await
+    }
+
+    /// Reads an in-memory HLS asset. For a missing segment, waits up to `wait` for
+    /// ffmpeg to commit it instead of returning an immediate 404 to AVPlayer.
+    pub async fn get_hls_bytes_wait(
+        &self,
+        session_id: &str,
+        generation: Option<u64>,
+        filename: &str,
+        wait: Duration,
     ) -> Result<Bytes, ApiError> {
         if !is_safe_hls_filename(filename) {
             return Err(ApiError::bad_request(
@@ -887,20 +909,29 @@ impl SessionManager {
             ));
         }
         let arc = self.find_session(session_id).await?;
-        let ring = {
+        let (ring, still_active_gen) = {
             let guard = arc.lock().await;
             let gen = generation.unwrap_or(guard.generation);
-            guard.rings.get(&gen).cloned()
-        }
-        .ok_or_else(|| {
+            (guard.rings.get(&gen).cloned(), gen == guard.generation)
+        };
+        let ring = ring.ok_or_else(|| {
             ApiError::not_found("ring_not_found", "HLS ring buffer is not available.")
         })?;
 
-        ring.get_file(filename).await.ok_or_else(|| {
-            ApiError::not_found(
-                "segment_not_found",
-                format!("HLS asset '{filename}' is not available in memory yet."),
-            )
+        ring.get_file_wait(filename, wait).await.ok_or_else(|| {
+            if still_active_gen && !ring.is_cancelled() && filename.ends_with(".m4s") {
+                // Segment is still being produced: tell AVPlayer to retry instead of
+                // treating the stream as permanently gone.
+                ApiError::service_unavailable(
+                    "segment_not_ready",
+                    format!("HLS segment '{filename}' is still buffering."),
+                )
+            } else {
+                ApiError::not_found(
+                    "segment_not_found",
+                    format!("HLS asset '{filename}' is not available in memory yet."),
+                )
+            }
         })
     }
 

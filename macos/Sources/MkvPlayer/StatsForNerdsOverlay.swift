@@ -96,6 +96,7 @@ final class StatsForNerdsModel: ObservableObject {
     @Published var startupTimeSec: Double = 0
     @Published var corner: StatsCorner = .topLeft
     @Published var copiedBadge: Bool = false
+    @Published var lastReconnectReason: String?
 
     private var pollTask: Task<Void, Never>?
     private let maxSamples = 30
@@ -455,6 +456,9 @@ struct StatsForNerdsOverlayView: View {
             let segStr = metrics.lastSegmentLatencyMs.map { String(format: "%.0fms", $0) } ?? "—"
             let startStr = model.startupTimeSec > 0 ? String(format: "%.2fs", model.startupTimeSec) : "—"
             row("Health", "Stalls \(model.stalls) · Drop \(model.droppedFrames) · Start \(startStr) · Seg \(segStr)")
+            if let reason = model.lastReconnectReason, !reason.isEmpty {
+                row("Recover", String(reason.prefix(110)))
+            }
 
             // 4. P2P Swarm & RAM Ring Buffer (auto-shown when applicable)
             if let p2p = model.stats?.p2p, p2p.active {

@@ -33,11 +33,40 @@ pub async fn proxy_stream_url(
         }
     }
 
-    let resp = http
-        .get_with_doh(target_url, &merged, doh_enabled, doh_url, Duration::from_secs(20))
-        .await?;
+    let url_path = target_url
+        .split('?')
+        .next()
+        .unwrap_or(target_url)
+        .to_ascii_lowercase();
+    let looks_like_playlist = url_path.ends_with(".m3u8") || url_path.ends_with(".m3u");
+
+    // Playlists use a bounded total timeout with retry; media segments use the
+    // long-lived streaming client (30s read timeout, no total timeout) so slow
+    // but flowing segments are never cut off at 20s.
+    let resp = if looks_like_playlist {
+        http.get_with_doh_resilient(target_url, &merged, doh_enabled, doh_url, Duration::from_secs(20))
+            .await?
+    } else {
+        http.get_streaming_resilient(target_url, &merged, 3).await?
+    };
 
     let status = resp.status();
+    if crate::http_client::is_retryable_status(status) {
+        eprintln!(
+            "[hls-proxy] upstream still returned {} after retries for {}",
+            status.as_u16(),
+            url_path
+        );
+        let mut out = Response::new(Body::from("upstream temporarily unavailable"));
+        *out.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        out.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        out.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return Ok(out);
+    }
     let content_type = resp
         .headers()
         .get(header::CONTENT_TYPE)
@@ -45,13 +74,7 @@ pub async fn proxy_stream_url(
         .map(String::from)
         .unwrap_or_else(|| guess_media_content_type(target_url).to_string());
 
-    let url_path = target_url
-        .split('?')
-        .next()
-        .unwrap_or(target_url)
-        .to_ascii_lowercase();
-    let is_m3u8 = url_path.ends_with(".m3u8")
-        || url_path.ends_with(".m3u")
+    let is_m3u8 = looks_like_playlist
         || content_type.to_ascii_lowercase().contains("mpegurl");
 
     if is_m3u8 && status.is_success() {

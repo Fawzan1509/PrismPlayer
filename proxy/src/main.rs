@@ -956,6 +956,10 @@ async fn internal_hls_put_handler(
     Ok(StatusCode::OK)
 }
 
+/// How long a segment GET waits for ffmpeg to commit a not-yet-ready segment
+/// before returning 503 to AVPlayer (which retries instead of failing playback).
+const HLS_SEGMENT_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
 async fn hls_active_file_handler(
     State(state): State<AppState>,
     Path((session_id, file)): Path<(String, String)>,
@@ -963,7 +967,7 @@ async fn hls_active_file_handler(
 ) -> Result<Response, ApiError> {
     let bytes = state
         .sessions
-        .get_hls_bytes(&session_id, None, &file)
+        .get_hls_bytes_wait(&session_id, None, &file, HLS_SEGMENT_WAIT)
         .await?;
     Ok(serve_hls_bytes(bytes, &file, &headers))
 }
@@ -975,7 +979,7 @@ async fn hls_gen_file_handler(
 ) -> Result<Response, ApiError> {
     let bytes = state
         .sessions
-        .get_hls_bytes(&session_id, Some(gen), &file)
+        .get_hls_bytes_wait(&session_id, Some(gen), &file, HLS_SEGMENT_WAIT)
         .await?;
     Ok(serve_hls_bytes(bytes, &file, &headers))
 }
@@ -1073,17 +1077,8 @@ async fn internal_upstream_proxy_handler(
 
     let resp = state
         .http
-        .streaming()
-        .get(target)
-        .headers(crate::http_client::build_header_map(&forwarded))
-        .send()
-        .await
-        .map_err(|err| {
-            ApiError::bad_gateway(
-                "upstream_proxy_failed",
-                format!("Upstream media request failed: {err}"),
-            )
-        })?;
+        .get_streaming_resilient(target, &forwarded, 3)
+        .await?;
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut builder = Response::builder().status(status);
@@ -1109,7 +1104,12 @@ async fn internal_upstream_proxy_handler(
             stream_meter.record_bytes(bytes.len() as u64);
             Ok::<Bytes, std::io::Error>(bytes)
         }
-        Err(err) => Err(std::io::Error::other(err)),
+        Err(err) => {
+            // Mid-stream upstream drop: end the local response cleanly. ffmpeg's
+            // bounded reconnect (with Range resume) re-requests through this proxy.
+            eprintln!("[upstream] stream interrupted: {err}");
+            Err(std::io::Error::other(err))
+        }
     });
     builder.body(Body::from_stream(stream)).map_err(|err| {
         ApiError::internal(
