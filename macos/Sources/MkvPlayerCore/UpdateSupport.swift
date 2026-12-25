@@ -143,3 +143,75 @@ public enum UpdateDigest {
         bytes.map { String(format: "%02x", $0) }.joined()
     }
 }
+
+/// Minimal Decodable release metadata used by unit tests and `ReleaseSelector`.
+public struct ReleaseEntry: Decodable, Equatable, Sendable {
+    public let tagName: String
+    public let draft: Bool
+    public let prerelease: Bool
+
+    public init(tagName: String, draft: Bool = false, prerelease: Bool = false) {
+        self.tagName = tagName
+        self.draft = draft
+        self.prerelease = prerelease
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case tagName = "tag_name"
+        case draft
+        case prerelease
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.tagName = try c.decode(String.self, forKey: .tagName)
+        self.draft = try c.decodeIfPresent(Bool.self, forKey: .draft) ?? false
+        self.prerelease = try c.decodeIfPresent(Bool.self, forKey: .prerelease) ?? false
+    }
+}
+
+/// Helpers for filtering GitHub `/releases` responses (drafts, pre-releases, empty arrays).
+public enum ReleaseSelector {
+    /// Default ON while app version is pre-1.0 or explicitly tagged `-alpha` / `-beta`.
+    public static func defaultIncludePrereleases(forVersion raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("-alpha") || lower.contains("-beta") {
+            return true
+        }
+        guard let parsed = SemanticVersion(parsing: raw) else {
+            return true
+        }
+        return parsed.major < 1
+    }
+
+    /// Selects the highest semantic-version release from a `/releases` list, always filtering
+    /// out drafts and optionally filtering out pre-releases.
+    public static func selectLatest<T>(
+        from releases: [T],
+        includePrereleases: Bool,
+        metadata: (T) -> (tagName: String, draft: Bool, prerelease: Bool)
+    ) -> T? {
+        var best: (item: T, version: SemanticVersion)?
+        for item in releases {
+            let meta = metadata(item)
+            if meta.draft { continue }
+            if meta.prerelease && !includePrereleases { continue }
+            guard let ver = SemanticVersion(parsing: meta.tagName) else { continue }
+            if let currentBest = best {
+                if ver > currentBest.version {
+                    best = (item, ver)
+                }
+            } else {
+                best = (item, ver)
+            }
+        }
+        return best?.item
+    }
+
+    public static func decodeAndSelectLatest(from data: Data, includePrereleases: Bool) throws -> ReleaseEntry? {
+        let entries = try JSONDecoder().decode([ReleaseEntry].self, from: data)
+        return selectLatest(from: entries, includePrereleases: includePrereleases) {
+            ($0.tagName, $0.draft, $0.prerelease)
+        }
+    }
+}

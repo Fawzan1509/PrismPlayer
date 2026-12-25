@@ -240,6 +240,33 @@ struct UpdatesSettingsPane: View {
 
                 hairline
 
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Include pre-releases (alpha/beta)")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(AIOTheme.textPrimary)
+                        Text("Includes early preview builds when checking GitHub Releases.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(AIOTheme.textTertiary)
+                    }
+                    Spacer()
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { updater.includePrereleases },
+                            set: { updater.includePrereleases = $0 }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(AIOTheme.accent)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+
+                hairline
+
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Current Version")

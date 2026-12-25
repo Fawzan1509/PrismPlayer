@@ -34,6 +34,7 @@ struct AvailableUpdate: Equatable {
 enum UpdaterError: LocalizedError {
     case invalidResponse
     case httpStatus(Int)
+    case repoUnavailable(String)
     case invalidReleaseTag(String)
     case noAsset
     case downloadFailed
@@ -49,6 +50,8 @@ enum UpdaterError: LocalizedError {
             return "The update server returned an invalid response."
         case .httpStatus(let code):
             return "The update server returned HTTP \(code)."
+        case .repoUnavailable(let repo):
+            return "Could not access releases for \(repo) (HTTP 404). The repository may be private or unreachable."
         case .invalidReleaseTag(let tag):
             return "The latest release has an invalid version tag: \(tag)"
         case .noAsset:
@@ -71,14 +74,21 @@ enum UpdaterError: LocalizedError {
 
 @MainActor
 final class AppUpdater: ObservableObject {
-    static let latestReleaseURL = URL(string: "https://api.github.com/repos/Fawzan1509/PrismPlayer/releases/latest")!
-    static let releasePageURL = URL(string: "https://github.com/Fawzan1509/PrismPlayer/releases/latest")!
+    static let repoSlug = "Fawzan1509/PrismPlayer"
+    static let releasesListURL = URL(string: "https://api.github.com/repos/Fawzan1509/PrismPlayer/releases?per_page=10")!
+    static let releasePageURL = URL(string: "https://github.com/Fawzan1509/PrismPlayer/releases")!
     private static let autoCheckKey = "com.prismplayer.autoCheckUpdates"
+    private static let includePrereleasesKey = "com.prismplayer.includePrereleases"
     private static let skippedVersionKey = "com.prismplayer.skippedUpdateVersion"
 
     @Published var autoCheckEnabled: Bool {
         didSet {
             UserDefaults.standard.set(autoCheckEnabled, forKey: Self.autoCheckKey)
+        }
+    }
+    @Published var includePrereleases: Bool {
+        didSet {
+            UserDefaults.standard.set(includePrereleases, forKey: Self.includePrereleasesKey)
         }
     }
     @Published private(set) var skippedVersion: String?
@@ -106,6 +116,18 @@ final class AppUpdater: ObservableObject {
             self.autoCheckEnabled = true
         } else {
             self.autoCheckEnabled = defaults.bool(forKey: Self.autoCheckKey)
+        }
+        let detectedVersion: String = {
+            if let value = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+            return "0.2.0"
+        }()
+        if defaults.object(forKey: Self.includePrereleasesKey) == nil {
+            self.includePrereleases = ReleaseSelector.defaultIncludePrereleases(forVersion: detectedVersion)
+        } else {
+            self.includePrereleases = defaults.bool(forKey: Self.includePrereleasesKey)
         }
         self.skippedVersion = defaults.string(forKey: Self.skippedVersionKey)
     }
@@ -180,7 +202,18 @@ final class AppUpdater: ObservableObject {
                 let release = try await self.fetchLatestRelease()
                 try Task.checkCancellation()
                 self.isChecking = false
-                self.handle(release: release, manual: manual)
+                if let release {
+                    self.handle(release: release, manual: manual)
+                } else {
+                    self.availableUpdate = nil
+                    self.phase = .idle
+                    self.fallbackToReleasePage = false
+                    let msg = "No releases published yet (you're on \(self.currentVersion))"
+                    self.lastCheckSummary = msg
+                    if manual {
+                        self.presentAlert(title: "No Releases Yet", text: msg)
+                    }
+                }
             } catch is CancellationError {
                 self.isChecking = false
             } catch {
@@ -249,8 +282,8 @@ final class AppUpdater: ObservableObject {
         showPrompt = true
     }
 
-    private func fetchLatestRelease() async throws -> GitHubRelease {
-        var request = URLRequest(url: Self.latestReleaseURL, timeoutInterval: 20)
+    private func fetchLatestRelease() async throws -> GitHubRelease? {
+        var request = URLRequest(url: Self.releasesListURL, timeoutInterval: 20)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("PrismPlayer/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
@@ -258,10 +291,17 @@ final class AppUpdater: ObservableObject {
         guard let http = response as? HTTPURLResponse else {
             throw UpdaterError.invalidResponse
         }
+        if http.statusCode == 404 {
+            throw UpdaterError.repoUnavailable(Self.repoSlug)
+        }
         guard (200..<300).contains(http.statusCode) else {
             throw UpdaterError.httpStatus(http.statusCode)
         }
-        return try JSONDecoder().decode(GitHubRelease.self, from: data)
+        let releases = try JSONDecoder().decode([GitHubRelease].self, from: data)
+        return ReleaseSelector.selectLatest(
+            from: releases,
+            includePrereleases: includePrereleases
+        ) { ($0.tagName, $0.draft, $0.prerelease) }
     }
 
     private static func selectAsset(from assets: [GitHubAsset]) -> GitHubAsset? {
@@ -631,6 +671,8 @@ private struct GitHubRelease: Decodable {
     let name: String?
     let body: String?
     let htmlURL: URL?
+    let draft: Bool
+    let prerelease: Bool
     let assets: [GitHubAsset]
 
     enum CodingKeys: String, CodingKey {
@@ -638,7 +680,20 @@ private struct GitHubRelease: Decodable {
         case name
         case body
         case htmlURL = "html_url"
+        case draft
+        case prerelease
         case assets
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.tagName = try c.decode(String.self, forKey: .tagName)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name)
+        self.body = try c.decodeIfPresent(String.self, forKey: .body)
+        self.htmlURL = try c.decodeIfPresent(URL.self, forKey: .htmlURL)
+        self.draft = try c.decodeIfPresent(Bool.self, forKey: .draft) ?? false
+        self.prerelease = try c.decodeIfPresent(Bool.self, forKey: .prerelease) ?? false
+        self.assets = try c.decodeIfPresent([GitHubAsset].self, forKey: .assets) ?? []
     }
 }
 
