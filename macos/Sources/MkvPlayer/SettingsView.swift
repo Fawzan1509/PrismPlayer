@@ -95,6 +95,8 @@ struct SettingsView: View {
                     formattingPane
                 case .sync:
                     syncAndHomePane
+                case .updates:
+                    UpdatesSettingsPane(updater: appState.updater)
                 }
             }
             .padding(.horizontal, 36)
@@ -718,6 +720,33 @@ struct SettingsView: View {
                 }
                 .padding(14)
             }
+
+            settingsGroup("TLS / Certificate Security") {
+                VStack(alignment: .leading, spacing: 8) {
+                    toggleRow(
+                        "Allow insecure TLS fallback (not recommended)",
+                        subtitle: "Off by default. Only retries without certificate verification if strict TLS and the built-in rustls fallback both fail.",
+                        isOn: Binding(
+                            get: { appState.settings.allowInsecureTlsFallback },
+                            set: { val in
+                                appState.settings.allowInsecureTlsFallback = val
+                                Task { await appState.saveSettings() }
+                            }
+                        )
+                    )
+                    if appState.settings.allowInsecureTlsFallback {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.shield.fill")
+                                .foregroundStyle(AIOTheme.warning)
+                                .font(.system(size: 11.5))
+                            Text("Disabling certificate verification exposes affected HTTPS streams to interception. Turn this back off after testing.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(AIOTheme.warning)
+                        }
+                    }
+                }
+                .padding(14)
+            }
         }
     }
 
@@ -958,7 +987,7 @@ struct SettingsView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 11)
                 hairline
-                toggleRow("Auto-failover on Error", subtitle: "Automatically switches to the next ranked stream on stall or timeout", isOn: $appState.settings.autoFailover)
+                toggleRow("Auto-try next stream on failure (once)", subtitle: "Automatically switches once to the next native-compatible stream on fatal stall, TLS, or timeout", isOn: $appState.settings.autoFailover)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 11)
             }
@@ -1074,6 +1103,17 @@ struct SettingsView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                             .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        appState.exportDiagnostics()
+                    } label: {
+                        Label("Export Report…", systemImage: "square.and.arrow.up")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(AIOTheme.accent.opacity(0.8), in: RoundedRectangle(cornerRadius: 7))
                     }
                     .buttonStyle(.plain)
                 }
@@ -1672,6 +1712,27 @@ struct SettingsView: View {
                     Slider(value: $appState.settings.subtitleBgOpacity, in: 0...0.95)
                         .frame(width: 180)
                         .tint(AIOTheme.accentBright)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                hairline
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("HDR Subtitle Brightness").font(.system(size: 13, weight: .medium))
+                        Text("Dims white text in HDR/Dolby Vision to prevent eye strain")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(AIOTheme.textTertiary)
+                    }
+                    Spacer()
+                    Text("\(Int((appState.settings.subtitleHdrBrightness * 100).rounded()))%")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(AIOTheme.textTertiary)
+                    Slider(value: $appState.settings.subtitleHdrBrightness, in: 0.4...1.0)
+                        .frame(width: 180)
+                        .tint(AIOTheme.accentBright)
+                        .onChange(of: appState.settings.subtitleHdrBrightness) { _, _ in
+                            appState.playerVM.applySubtitleTextStyleRules()
+                            Task { await appState.saveSettings() }
+                        }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 10)
             }

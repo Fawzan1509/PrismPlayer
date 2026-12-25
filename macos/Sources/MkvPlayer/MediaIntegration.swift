@@ -1,8 +1,46 @@
 import AppKit
 import AVFoundation
 import AVKit
+import IOKit.pwr_mgt
 import MediaPlayer
 import SwiftUI
+
+/// Explicit `IOPMAssertion` guard keeping the display awake strictly while video is actively playing.
+final class SleepAssertionController {
+    private var assertionID: IOPMAssertionID = 0
+    private var isHeld = false
+
+    func setActive(_ active: Bool) {
+        if active {
+            guard !isHeld else { return }
+            var id: IOPMAssertionID = 0
+            let reason = "PrismPlayer active video playback" as CFString
+            let status = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                reason,
+                &id
+            )
+            if status == kIOReturnSuccess {
+                assertionID = id
+                isHeld = true
+            }
+        } else {
+            release()
+        }
+    }
+
+    func release() {
+        guard isHeld else { return }
+        IOPMAssertionRelease(assertionID)
+        assertionID = 0
+        isHeld = false
+    }
+
+    deinit {
+        release()
+    }
+}
 
 /// Wires macOS Media Keys, Control Center, and Lock Screen via MPNowPlayingInfoCenter
 /// and MPRemoteCommandCenter.

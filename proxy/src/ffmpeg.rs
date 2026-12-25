@@ -12,6 +12,113 @@ use crate::probe::{
 };
 use crate::store::AudioFallbackMode;
 
+const CA_BUNDLE_CANDIDATES: &[&str] = &[
+    "/opt/homebrew/etc/ca-certificates/cert.pem",
+    "/usr/local/etc/ca-certificates/cert.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// Detects a valid PEM CA bundle path for static OpenSSL `ffmpeg`/`ffprobe` builds on macOS.
+/// Priority: `SSL_CERT_FILE` env var -> Homebrew arm64 -> Homebrew x86_64 -> macOS system bundle.
+pub fn discover_ca_bundle() -> Option<PathBuf> {
+    let env_val = std::env::var("SSL_CERT_FILE").ok();
+    let paths: Vec<&Path> = CA_BUNDLE_CANDIDATES.iter().map(Path::new).collect();
+    discover_ca_bundle_from(env_val.as_deref(), &paths)
+}
+
+pub fn discover_ca_bundle_from(
+    env_override: Option<&str>,
+    candidates: &[&Path],
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            if p.is_file() {
+                return Some(p.to_path_buf());
+            }
+        }
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            return Some(cand.to_path_buf());
+        }
+    }
+    None
+}
+
+pub fn is_https_url(raw: &str) -> bool {
+    raw.trim_start().to_ascii_lowercase().starts_with("https://")
+}
+
+/// Builds `ffmpeg`/`ffprobe` TLS flags strictly for `https://` inputs.
+/// Verification stays strictly ON (`-tls_verify 1`) unless `allow_insecure` is explicitly enabled.
+pub fn build_tls_args(
+    url: &str,
+    ca_bundle: Option<&Path>,
+    allow_insecure: bool,
+) -> Vec<String> {
+    if !is_https_url(url) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(bundle) = ca_bundle {
+        out.push("-ca_file".to_string());
+        out.push(bundle.to_string_lossy().into_owned());
+    }
+    out.push("-tls_verify".to_string());
+    out.push(if allow_insecure { "0" } else { "1" }.to_string());
+    out
+}
+
+/// Sets `SSL_CERT_FILE` on child `ffmpeg`/`ffprobe` processes so OpenSSL finds a valid CA bundle.
+pub fn apply_tls_env(cmd: &mut Command, ca_bundle: Option<&Path>) {
+    if let Some(bundle) = ca_bundle {
+        cmd.env("SSL_CERT_FILE", bundle);
+    }
+}
+
+/// Detects OpenSSL / FFmpeg TLS certificate verification failures in stderr output.
+pub fn is_tls_verify_error(stderr: &str) -> bool {
+    let lc = stderr.to_ascii_lowercase();
+    lc.contains("certificate verify failed")
+        || lc.contains("0a000086")
+        || lc.contains("unable to get local issuer certificate")
+        || lc.contains("self-signed certificate")
+        || lc.contains("ssl routines")
+        || lc.contains("tls handshake")
+}
+
+/// Strips query parameters from any `http://` or `https://` URLs inside error strings so long
+/// presigned R2/S3 signatures are never dumped into logs or UI error banners.
+pub fn sanitize_presigned_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
+        let http_pos = rest.find("http://");
+        let https_pos = rest.find("https://");
+        let start = match (http_pos, https_pos) {
+            (Some(a), Some(b)) => a.min(b),
+            _ => pos,
+        };
+        out.push_str(&rest[..start]);
+        let after_scheme = &rest[start..];
+        let end = after_scheme
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '>' | ')' | ']'))
+            .unwrap_or(after_scheme.len());
+        let url_part = &after_scheme[..end];
+        if let Some(q_idx) = url_part.find('?') {
+            out.push_str(&url_part[..q_idx]);
+            out.push_str("?[…]");
+        } else {
+            out.push_str(url_part);
+        }
+        rest = &after_scheme[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn format_ffmpeg_headers(headers: &HashMap<String, String>) -> Option<String> {
     if headers.is_empty() {
         return None;
@@ -449,6 +556,20 @@ pub(crate) fn build_hls_output_args(playlist_path: &Path, segment_pattern: &Path
     ]
 }
 
+/// Adaptive segment duration planner (2s startup chunks -> 6s steady-state).
+/// Note: Verified empirically on `ffmpeg 9.1` that `-hls_init_time` is ignored when
+/// `-hls_list_size 0` is active (and setting a huge `-hls_list_size` forces every
+/// segment to `hls_init_time`). Live fMP4 HLS therefore preserves `-hls_list_size 0`
+/// + keyframe-aligned `-hls_time 6` to prevent boundary glitches and eviction.
+#[allow(dead_code)]
+pub(crate) fn adaptive_segment_duration_seconds(segment_index: u64) -> u64 {
+    if segment_index < 3 {
+        2
+    } else {
+        6
+    }
+}
+
 /// Zero-SSD-wear fMP4 HLS muxer flags targeting our loopback HTTP `PUT` ring buffer.
 /// Omits `temp_file` because HTTP `PUT` cannot rename `.tmp` files; `axum` commits
 /// each segment atomically into RAM only after the full `PUT` body finishes.
@@ -557,7 +678,17 @@ pub(crate) fn http_resilience_args(is_p2p: bool) -> Vec<String> {
 
 /// Builds the input + seek + copy/audio arguments for a single-input or offset-audio remux.
 /// Exposed as `pub(crate)` for unit testing exact CLI flag generation.
+#[cfg(test)]
 pub(crate) fn build_remux_input_and_codec_args(cfg: &RemuxConfig<'_>) -> Vec<String> {
+    let ca_bundle = discover_ca_bundle();
+    build_remux_input_and_codec_args_with_tls(cfg, ca_bundle.as_deref(), false)
+}
+
+pub(crate) fn build_remux_input_and_codec_args_with_tls(
+    cfg: &RemuxConfig<'_>,
+    ca_bundle: Option<&Path>,
+    allow_insecure_tls: bool,
+) -> Vec<String> {
     let mut args = Vec::new();
     let is_p2p = crate::debrid::is_torrserver_stream_url(cfg.url);
     args.extend(["-hide_banner", "-loglevel", "warning", "-nostdin"].map(String::from));
@@ -571,6 +702,7 @@ pub(crate) fn build_remux_input_and_codec_args(cfg: &RemuxConfig<'_>) -> Vec<Str
                 out.push("-headers".to_string());
                 out.push(hdr_str);
             }
+            out.extend(build_tls_args(cfg.url, ca_bundle, allow_insecure_tls));
             out.extend(http_resilience_args(is_p2p));
         }
     };
@@ -663,8 +795,18 @@ pub(crate) fn build_remux_input_and_codec_args(cfg: &RemuxConfig<'_>) -> Vec<Str
     args
 }
 
+#[cfg(test)]
 pub fn spawn_remux(tools: &ToolPaths, cfg: RemuxConfig<'_>) -> Result<RemuxProcess, ApiError> {
+    spawn_remux_with_tls(tools, cfg, false)
+}
+
+pub fn spawn_remux_with_tls(
+    tools: &ToolPaths,
+    cfg: RemuxConfig<'_>,
+    allow_insecure_tls: bool,
+) -> Result<RemuxProcess, ApiError> {
     let ffmpeg = tools.require_ffmpeg()?;
+    let ca_bundle = discover_ca_bundle();
     let output_args = match cfg.output {
         RemuxOutput::Disk(dir) => {
             let playlist_path = dir.join("playlist.m3u8");
@@ -687,11 +829,18 @@ pub fn spawn_remux(tools: &ToolPaths, cfg: RemuxConfig<'_>) -> Result<RemuxProce
             tools.dovi_tool.as_deref().unwrap(),
             &cfg,
             output_args,
+            ca_bundle.as_deref(),
+            allow_insecure_tls,
         );
     }
 
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(build_remux_input_and_codec_args(&cfg));
+    apply_tls_env(&mut cmd, ca_bundle.as_deref());
+    cmd.args(build_remux_input_and_codec_args_with_tls(
+        &cfg,
+        ca_bundle.as_deref(),
+        allow_insecure_tls,
+    ));
     cmd.args(output_args);
 
     let summary = format_command_summary(ffmpeg, &cmd);
@@ -732,6 +881,8 @@ fn spawn_dv_p7_convert_pipeline(
     dovi_tool: &Path,
     cfg: &RemuxConfig<'_>,
     output_args: Vec<String>,
+    ca_bundle: Option<&Path>,
+    allow_insecure_tls: bool,
 ) -> Result<RemuxProcess, ApiError> {
     use std::os::unix::io::{FromRawFd, IntoRawFd};
 
@@ -753,11 +904,13 @@ fn spawn_dv_p7_convert_pipeline(
 
     // Stage 1: demux raw HEVC Annex B from upstream MKV.
     let mut demux = Command::new(ffmpeg);
+    apply_tls_env(&mut demux, ca_bundle);
     demux.args(["-hide_banner", "-loglevel", "warning", "-nostdin"]);
     if is_http_url(cfg.url) {
         if let Some(hdr_str) = format_ffmpeg_headers(cfg.headers) {
             demux.args(["-headers", &hdr_str]);
         }
+        demux.args(build_tls_args(cfg.url, ca_bundle, allow_insecure_tls));
         demux.args(http_resilience_args(is_p2p));
     }
     if cfg.seek_seconds > 0.05 {
@@ -792,6 +945,7 @@ fn spawn_dv_p7_convert_pipeline(
 
     // Stage 3: mux converted P8.1 HEVC (dvh1) + audio stream into fMP4 HLS.
     let mut mux = Command::new(ffmpeg);
+    apply_tls_env(&mut mux, ca_bundle);
     mux.args(["-hide_banner", "-loglevel", "warning", "-nostdin", "-fflags", "+genpts"]);
     if let Some(fps) = &cfg.video.frame_rate {
         mux.args(["-r", fps]);
@@ -803,6 +957,7 @@ fn spawn_dv_p7_convert_pipeline(
             if let Some(hdr_str) = format_ffmpeg_headers(cfg.headers) {
                 mux.args(["-headers", &hdr_str]);
             }
+            mux.args(build_tls_args(cfg.url, ca_bundle, allow_insecure_tls));
             mux.args(http_resilience_args(is_p2p));
         }
         if cfg.seek_seconds > 0.05 {
@@ -929,6 +1084,41 @@ fn apply_audio_args(
     cmd.args(build_audio_args_vec(audio, fallback, night_mode));
 }
 
+/// Builds the subtitle extraction output arguments with an explicit muxer format and
+/// a temp file name that keeps the real extension (`sub_5.part.vtt`), so ffmpeg can
+/// always infer the muxer and the atomic rename targets `sub_5.vtt`.
+pub(crate) fn subtitle_extract_output_args(stream_index: usize, output_path: &Path) -> (PathBuf, Vec<String>) {
+    let ext = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("vtt")
+        .to_ascii_lowercase();
+    let (codec, muxer) = match ext.as_str() {
+        "srt" => ("srt", "srt"),
+        "ass" => ("ass", "ass"),
+        _ => ("webvtt", "webvtt"),
+    };
+    let temp_ext = match ext.as_str() {
+        "srt" | "ass" | "vtt" => ext.as_str(),
+        _ => "vtt",
+    };
+    let stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sub");
+    let tmp_path = output_path.with_file_name(format!("{stem}.part.{temp_ext}"));
+    let args = vec![
+        "-map".to_string(),
+        format!("0:{stream_index}"),
+        "-c:s".to_string(),
+        codec.to_string(),
+        "-f".to_string(),
+        muxer.to_string(),
+        tmp_path.to_string_lossy().into_owned(),
+    ];
+    (tmp_path, args)
+}
+
 pub async fn extract_subtitle_vtt(
     tools: &ToolPaths,
     url: &str,
@@ -937,46 +1127,50 @@ pub async fn extract_subtitle_vtt(
     output_path: &Path,
 ) -> Result<(), ApiError> {
     let ffmpeg = tools.require_ffmpeg()?;
-    let tmp_path = output_path.with_extension("vtt.tmp");
+    let (tmp_path, output_args) = subtitle_extract_output_args(stream_index, output_path);
 
     let mut cmd = Command::new(ffmpeg);
+    let ca_bundle = discover_ca_bundle();
+    apply_tls_env(&mut cmd, ca_bundle.as_deref());
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
     if is_http_url(url) {
         if let Some(hdr_str) = format_ffmpeg_headers(headers) {
             cmd.args(["-headers", &hdr_str]);
         }
+        cmd.args(build_tls_args(url, ca_bundle.as_deref(), false));
         let is_p2p = crate::debrid::is_torrserver_stream_url(url);
         cmd.args(http_resilience_args(is_p2p));
     }
-    cmd.args([
-        "-i",
-        url,
-        "-map",
-        &format!("0:{stream_index}"),
-        "-c:s",
-        "webvtt",
-        tmp_path.to_str().unwrap_or("sub.vtt.tmp"),
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    cmd.args(["-i", url])
+        .args(output_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let output = cmd.output().await.map_err(|err| {
-        ApiError::internal("subtitle_extract_failed", format!("Failed to spawn ffmpeg for subtitles: {err}"))
+        eprintln!("[subtitles] Warning: failed to spawn ffmpeg for track {stream_index}: {err}");
+        ApiError::internal("subtitle_extract_failed", "Subtitle extraction is unavailable.")
     })?;
 
     if !output.status.success() {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        eprintln!(
+            "[subtitles] Warning: failed to extract subtitle track {stream_index} to {}: {stderr}",
+            output_path.display()
+        );
         return Err(ApiError::unprocessable(
             "subtitle_extract_failed",
-            format!("Could not extract subtitle track {stream_index}: {stderr}"),
+            format!("Subtitle track {stream_index} could not be extracted."),
         ));
     }
 
     tokio::fs::rename(&tmp_path, output_path).await.map_err(|err| {
-        ApiError::internal("subtitle_io_failed", format!("Could not finalize WebVTT file: {err}"))
+        eprintln!(
+            "[subtitles] Warning: could not finalize subtitle track {stream_index}: {err}"
+        );
+        ApiError::internal("subtitle_io_failed", "Could not finalize subtitle file.")
     })?;
 
     Ok(())
@@ -999,7 +1193,11 @@ fn format_command_summary(bin: &Path, cmd: &Command) -> String {
             s
         })
         .collect();
-    format!("{} {}", bin.display(), args.join(" "))
+    format!(
+        "{} {}",
+        bin.display(),
+        sanitize_presigned_urls(&args.join(" "))
+    )
 }
 
 pub fn redact_ffmpeg_headers(raw: &str) -> String {

@@ -8,13 +8,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 APP_NAME="PrismPlayer"
-VERSION="0.2.0"
+VERSION="${VERSION:-0.2.0}"
 BUNDLE_ID="com.prismplayer.macos"
 
 DIST_DIR="${REPO_ROOT}/dist"
 STAGE_DIR="${DIST_DIR}/dmg-stage"
 APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
 DMG_PATH="${DIST_DIR}/${APP_NAME}.dmg"
+ZIP_PATH="${DIST_DIR}/${APP_NAME}-${VERSION}.zip"
 
 MACOS_BIN="${REPO_ROOT}/macos/.build/release/MkvPlayer"
 PROXY_BIN="${REPO_ROOT}/proxy/target/release/mkv-remux-proxy"
@@ -30,7 +31,7 @@ if [[ ! -x "$MACOS_BIN" ]]; then
 fi
 
 echo "==> Preparing dist directory..."
-rm -rf "$APP_BUNDLE" "$STAGE_DIR" "$DMG_PATH"
+rm -rf "$APP_BUNDLE" "$STAGE_DIR" "$DMG_PATH" "$ZIP_PATH"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
 echo "==> Copying executables..."
@@ -249,6 +250,9 @@ codesign --force --sign - "${APP_BUNDLE}/Contents/MacOS/mkv-remux-proxy"
 codesign --force --sign - "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 codesign --force --deep --sign - "$APP_BUNDLE"
 
+echo "==> Creating update archive (${APP_NAME}-${VERSION}.zip)..."
+/usr/bin/ditto -c -k --keepParent "$APP_BUNDLE" "$ZIP_PATH"
+
 echo "==> Staging DMG contents..."
 mkdir -p "$STAGE_DIR"
 cp -R "$APP_BUNDLE" "${STAGE_DIR}/${APP_NAME}.app"
@@ -281,4 +285,4 @@ hdiutil create \
 rm -rf "$STAGE_DIR"
 
 echo "==> Done!"
-ls -lh "$DMG_PATH"
+ls -lh "$DMG_PATH" "$ZIP_PATH"

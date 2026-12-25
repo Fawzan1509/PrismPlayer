@@ -1,4 +1,5 @@
 import AVFoundation
+import MkvPlayerCore
 import SwiftUI
 
 struct RingBufferStatsSnapshot: Decodable {
@@ -10,6 +11,9 @@ struct RingBufferStatsSnapshot: Decodable {
     let memoryPressure: Bool?
     let avplayerSegmentIndex: Int
     let ffmpegLatestSegmentIndex: Int?
+    let fullWaits: Int?
+    let emptyWaits: Int?
+    let overflowEvictions: Int?
 
     enum CodingKeys: String, CodingKey {
         case bufferedSegments = "buffered_segments"
@@ -20,6 +24,9 @@ struct RingBufferStatsSnapshot: Decodable {
         case memoryPressure = "memory_pressure"
         case avplayerSegmentIndex = "avplayer_segment_index"
         case ffmpegLatestSegmentIndex = "ffmpeg_latest_segment_index"
+        case fullWaits = "full_waits"
+        case emptyWaits = "empty_waits"
+        case overflowEvictions = "overflow_evictions"
     }
 }
 
@@ -94,6 +101,7 @@ final class StatsForNerdsModel: ObservableObject {
     @Published var stalls: Int = 0
     @Published var droppedFrames: Int = 0
     @Published var startupTimeSec: Double = 0
+    @Published var failingSegmentURIs: [String] = []
     @Published var corner: StatsCorner = .topLeft
     @Published var copiedBadge: Bool = false
     @Published var lastReconnectReason: String?
@@ -124,6 +132,18 @@ final class StatsForNerdsModel: ObservableObject {
                         self.stalls = ev.numberOfStalls
                         self.droppedFrames = ev.numberOfDroppedVideoFrames
                         self.startupTimeSec = max(0, ev.startupTime)
+                    }
+                    if let errEvents = item.errorLog()?.events, !errEvents.isEmpty {
+                        let uris = errEvents.suffix(3).compactMap { ev -> String? in
+                            let raw = ev.uri?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            guard !raw.isEmpty else { return nil }
+                            return PlaybackHelpers.sanitizePresignedURLs(raw)
+                        }
+                        if self.failingSegmentURIs != uris {
+                            self.failingSegmentURIs = uris
+                        }
+                    } else if !self.failingSegmentURIs.isEmpty {
+                        self.failingSegmentURIs = []
                     }
                 }
                 if let sid = sessionId, !sid.isEmpty {
@@ -487,6 +507,30 @@ struct StatsForNerdsOverlayView: View {
                     "RAM Ring",
                     String(format: "%d seg (%.1f min) • %.0f/%.0f MB • %@", ring.bufferedSegments, minutes, usedMB, capMB, pacing)
                 )
+                row(
+                    "Ring I/O",
+                    String(
+                        format: "Full %d · Empty %d · Drop %d",
+                        ring.fullWaits ?? 0,
+                        ring.emptyWaits ?? 0,
+                        ring.overflowEvictions ?? 0
+                    )
+                )
+            }
+            if !model.failingSegmentURIs.isEmpty {
+                Divider().overlay(AIOTheme.border)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("ErrorLog URIs")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(AIOTheme.danger)
+                    ForEach(model.failingSegmentURIs, id: \.self) { uri in
+                        Text(uri)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(AIOTheme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
             }
         }
         .padding(12)

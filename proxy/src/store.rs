@@ -98,6 +98,14 @@ pub fn normalize_audio_output_settings(settings: &mut AppSettings) {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeriesTrackPref {
+    #[serde(default)]
+    pub audio_lang: Option<String>,
+    #[serde(default)]
+    pub subtitle_lang: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -170,6 +178,12 @@ pub struct AppSettings {
     pub subtitle_font_size: f64,
     #[serde(default = "default_sub_opacity")]
     pub subtitle_bg_opacity: f64,
+    /// Subtitle luminance during HDR / Dolby Vision playback (default 0.75 to avoid searing #FFFFFF).
+    #[serde(default = "default_sub_hdr_brightness")]
+    pub subtitle_hdr_brightness: f64,
+    /// Per-series remembered audio & subtitle languages (keyed by series IMDb/TMDB ID).
+    #[serde(default)]
+    pub series_track_prefs: std::collections::HashMap<String, SeriesTrackPref>,
     #[serde(default)]
     pub download_dir: String,
     // External tracking (Trakt & AniList)
@@ -232,6 +246,10 @@ pub struct AppSettings {
     pub avplayer_forward_buffer_sec: u64,
     #[serde(default = "default_true")]
     pub prebuffer_while_paused: bool,
+    /// Opt-in, off-by-default escape hatch for CDNs/R2 endpoints with broken TLS chains.
+    /// Strict certificate verification always remains ON by default.
+    #[serde(default)]
+    pub allow_insecure_tls_fallback: bool,
 }
 
 /// Partial live-reload payload for `PUT /settings/buffer`.
@@ -278,10 +296,10 @@ fn default_torrserver_idle_sleep_secs() -> u64 {
     300
 }
 fn default_torrserver_cache_mb() -> u64 {
-    256
+    512
 }
 fn default_torrserver_preload() -> u64 {
-    15
+    25
 }
 fn default_torrserver_conns() -> u64 {
     100
@@ -291,6 +309,9 @@ fn default_sub_font_size() -> f64 {
 }
 fn default_sub_opacity() -> f64 {
     0.65
+}
+fn default_sub_hdr_brightness() -> f64 {
+    0.75
 }
 fn default_aspect_mode() -> String {
     "fit".to_string()
@@ -357,6 +378,8 @@ impl Default for AppSettings {
             audio_output_presets: AudioOutputPresets::default(),
             subtitle_font_size: default_sub_font_size(),
             subtitle_bg_opacity: default_sub_opacity(),
+            subtitle_hdr_brightness: default_sub_hdr_brightness(),
+            series_track_prefs: std::collections::HashMap::new(),
             download_dir: default_download_dir(),
             trakt_client_id: String::new(),
             trakt_access_token: String::new(),
@@ -384,6 +407,7 @@ impl Default for AppSettings {
             ram_rewind_percent: default_ram_rewind_percent(),
             avplayer_forward_buffer_sec: default_avplayer_forward_buffer_sec(),
             prebuffer_while_paused: true,
+            allow_insecure_tls_fallback: false,
         }
     }
 }
@@ -841,15 +865,23 @@ fn resolve_state_path() -> PathBuf {
 }
 
 async fn write_atomic(path: &PathBuf, bytes: &[u8]) -> Result<(), ApiError> {
+    use tokio::io::AsyncWriteExt;
+
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|err| {
             ApiError::internal("state_dir_failed", format!("Could not create state dir: {err}"))
         })?;
     }
     let tmp = path.with_extension("json.tmp");
-    tokio::fs::write(&tmp, bytes).await.map_err(|err| {
+    let mut file = tokio::fs::File::create(&tmp).await.map_err(|err| {
+        ApiError::internal("state_write_failed", format!("Could not create state temp file: {err}"))
+    })?;
+    file.write_all(bytes).await.map_err(|err| {
         ApiError::internal("state_write_failed", format!("Could not write state file: {err}"))
     })?;
+    // Flush OS buffers before atomic rename so a sudden crash/power loss never leaves a zero-byte file.
+    let _ = file.sync_all().await;
+    drop(file);
     tokio::fs::rename(&tmp, path).await.map_err(|err| {
         ApiError::internal("state_rename_failed", format!("Could not commit state file: {err}"))
     })?;

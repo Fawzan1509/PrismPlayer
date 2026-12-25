@@ -1,3 +1,4 @@
+import MkvPlayerCore
 import SwiftUI
 
 /// Signature AIOStreams scannable horizontal stream formatter row.
@@ -57,6 +58,15 @@ struct StreamFormatterRow: View {
                     if stream.isHls {
                         BadgePill.hls()
                     }
+                    if let seeders = stream.seeders, seeders > 0 {
+                        BadgePill(
+                            text: "\(seeders) S",
+                            background: Color.white.opacity(0.06),
+                            border: AIOTheme.border,
+                            foreground: AIOTheme.textPrimary
+                        )
+                        .monospacedDigit()
+                    }
                     if formatting.showProvider {
                         BadgePill(
                             text: stream.providerName,
@@ -68,13 +78,14 @@ struct StreamFormatterRow: View {
                     Spacer(minLength: 0)
                 }
 
-                // Subtle filename / language line
+                // Quiet secondary release filename with hover tooltip
                 HStack(spacing: 8) {
                     Text(stream.title.replacingOccurrences(of: "\n", with: " • "))
-                        .font(.system(size: 12, weight: .regular, design: .monospaced))
-                        .foregroundStyle(AIOTheme.textSecondary)
+                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                        .foregroundStyle(AIOTheme.textTertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help(stream.title)
 
                     if formatting.showLanguages && !stream.languages.isEmpty {
                         Text(stream.languages.prefix(3).joined(separator: ", "))

@@ -388,8 +388,29 @@ final class PlayerHUDVisibilityModel: ObservableObject {
 
     // MARK: - Window Notifications
 
+    private var onDisplayChanged: ((NSWindow?) -> Void)?
+
+    func setDisplayChangeHandler(_ handler: @escaping (NSWindow?) -> Void) {
+        onDisplayChanged = handler
+        handler(window)
+    }
+
     private func installObservers(for window: NSWindow) {
         let nc = NotificationCenter.default
+        windowObservers.append(
+            nc.addObserver(forName: NSWindow.didChangeScreenNotification, object: window, queue: .main) { [weak self, weak window] _ in
+                Task { @MainActor [weak self, weak window] in
+                    self?.onDisplayChanged?(window)
+                }
+            }
+        )
+        windowObservers.append(
+            nc.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.onDisplayChanged?(self?.window)
+                }
+            }
+        )
         windowObservers.append(
             nc.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in

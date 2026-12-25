@@ -1,7 +1,41 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
 use serde::Serialize;
 
 use crate::hls_ring::RingStats;
 use crate::probe::ProbeReport;
+
+const MAX_RECENT_ERRORS: usize = 20;
+
+/// Bounded ring buffer of recent backend error messages, redacted on both insert and snapshot.
+#[derive(Clone, Default)]
+pub struct ErrorLogBuffer {
+    inner: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl ErrorLogBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&self, raw: impl AsRef<str>) {
+        let redacted = redact_secrets(raw.as_ref().trim());
+        if redacted.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_RECENT_ERRORS {
+            guard.pop_front();
+        }
+        guard.push_back(redacted);
+    }
+
+    pub fn snapshot(&self) -> Vec<String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().map(|s| redact_secrets(s)).collect()
+    }
+}
 
 /// Computes required average stream bitrate in bytes/sec from `size_bytes / duration_sec`,
 /// falling back to `ffprobe` container `bit_rate / 8.0`.
@@ -103,6 +137,9 @@ pub struct RingBufferStatsSnapshot {
     pub avplayer_segment_index: u64,
     pub ffmpeg_latest_segment_index: Option<u64>,
     pub memory_pressure: bool,
+    pub full_waits: u64,
+    pub empty_waits: u64,
+    pub overflow_evictions: u64,
 }
 
 pub const SPEED_SOURCE_P2P: &str = "p2p";
@@ -266,6 +303,7 @@ pub struct DiagnosticsResponse {
     pub dovi_rpu_available: bool,
     pub dovi_tool_available: bool,
     pub active_sessions: usize,
+    pub hardware_profile: Option<String>,
     pub playback_mode: Option<String>,
     pub dynamic_range: Option<String>,
     pub dv_profile: Option<u32>,
@@ -280,6 +318,7 @@ pub struct DiagnosticsResponse {
     pub p2p_peers: Option<u64>,
     pub p2p_preload_percent: Option<f64>,
     pub p2p_health: Option<String>,
+    pub recent_errors: Vec<String>,
 }
 
 /// Strictly redacts API keys, OAuth tokens, Debrid tokens, `Authorization` headers,
@@ -323,7 +362,8 @@ pub fn redact_secrets(input: &str) -> String {
     if !out.ends_with('\n') && rebuilt.ends_with('\n') {
         rebuilt.pop();
     }
-    rebuilt
+    // 3. Strip any remaining presigned URL query strings (e.g. Cloudflare R2 / S3 / CDN tokens).
+    crate::ffmpeg::sanitize_presigned_urls(&rebuilt)
 }
 
 fn redact_query_and_kv(line: &str) -> String {

@@ -722,9 +722,14 @@ struct MyListView: View {
 
 // MARK: - Netflix-Style Details View + Episodes + Stream Picker
 
+private final class HeroTintModel: ObservableObject {
+    @Published var color: Color = AIOTheme.background
+}
+
 struct DetailsView: View {
     @ObservedObject var appState: AppState
     let details: MediaDetails
+    @StateObject private var heroTint = HeroTintModel()
 
     var body: some View {
         ScrollView {
@@ -743,14 +748,24 @@ struct DetailsView: View {
                     .frame(height: 380)
                     .frame(maxWidth: .infinity)
                     .clipped()
+                    .task(id: details.poster ?? details.background) {
+                        if let raw = details.poster ?? details.background, let url = URL(string: raw),
+                           let sampled = await ImagePipeline.shared.dominantTintColor(for: url) {
+                            withAnimation(.easeOut(duration: 0.35)) {
+                                heroTint.color = sampled
+                            }
+                        } else {
+                            heroTint.color = AIOTheme.background
+                        }
+                    }
 
                     LinearGradient(
-                        colors: [AIOTheme.background.opacity(0.95), AIOTheme.background.opacity(0.55), .clear],
+                        colors: [heroTint.color.opacity(0.55), AIOTheme.background.opacity(0.45), .clear],
                         startPoint: .leading,
                         endPoint: .trailing
                     )
                     LinearGradient(
-                        colors: [AIOTheme.background, AIOTheme.background.opacity(0.4), .clear],
+                        colors: [AIOTheme.background, heroTint.color.opacity(0.28), .clear],
                         startPoint: .bottom,
                         endPoint: .center
                     )

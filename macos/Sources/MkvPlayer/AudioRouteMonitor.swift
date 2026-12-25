@@ -92,7 +92,7 @@ enum SpatialAudioMode: String, CaseIterable, Identifiable {
 }
 
 /// Best-effort AirPods battery values exposed by macOS IORegistry.
-struct AirPodsBattery: Equatable {
+struct AirPodsBattery: Equatable, Sendable {
     var left: Int?
     var right: Int?
     var casePercent: Int?
@@ -171,13 +171,20 @@ private final class CoreAudioListenerToken {
     private var address: AudioObjectPropertyAddress
     private let block: AudioObjectPropertyListenerBlock
 
-    init?(address: AudioObjectPropertyAddress, handler: @escaping () -> Void) {
+    private let queue: DispatchQueue
+
+    init?(
+        address: AudioObjectPropertyAddress,
+        queue: DispatchQueue,
+        handler: @escaping () -> Void
+    ) {
         self.address = address
+        self.queue = queue
         self.block = { _, _ in handler() }
         let status = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
             &self.address,
-            DispatchQueue.main,
+            queue,
             block
         )
         if status != noErr { return nil }
@@ -188,7 +195,7 @@ private final class CoreAudioListenerToken {
         AudioObjectRemovePropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
             &addr,
-            DispatchQueue.main,
+            queue,
             block
         )
     }
@@ -206,6 +213,7 @@ final class AudioRouteMonitor: ObservableObject {
 
     private var listenerToken: CoreAudioListenerToken?
     private var batteryTask: Task<Void, Never>?
+    private let routeQueue = DispatchQueue(label: "com.prismplayer.audio-route", qos: .utility)
     private var started = false
     private var lowBatteryNotified = false
 
@@ -222,14 +230,22 @@ final class AudioRouteMonitor: ObservableObject {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        listenerToken = CoreAudioListenerToken(address: address) { [weak self] in
-            Task { @MainActor in self?.refreshRoute() }
+        // Read CoreAudio properties on the utility queue so route changes never
+        // block the main thread or the video layer.
+        listenerToken = CoreAudioListenerToken(address: address, queue: routeQueue) { [weak self] in
+            guard let self else { return }
+            let updated = Self.currentRoute()
+            Task { @MainActor in self.applyRoute(updated) }
         }
         scheduleBatteryLoopIfNeeded()
     }
 
     func refreshRoute() {
         let updated = Self.currentRoute()
+        applyRoute(updated)
+    }
+
+    private func applyRoute(_ updated: AudioOutputRoute) {
         guard updated != route else { return }
         let previous = route
         route = updated
@@ -270,15 +286,21 @@ final class AudioRouteMonitor: ObservableObject {
             if battery != nil { battery = nil }
             return
         }
-        let latest = AirPodsBatteryReader.read()
-        battery = latest
-        if let latest, let lowest = latest.lowestPercent, lowest < 15, !lowBatteryNotified {
-            lowBatteryNotified = true
-            onLowBattery?("AirPods battery low — \(latest.summary)")
+        // IOKit registry reads run off the main thread.
+        Task { @MainActor [weak self] in
+            let latest = await Task.detached(priority: .utility) {
+                AirPodsBatteryReader.read()
+            }.value
+            guard let self, self.route.isAirPods else { return }
+            self.battery = latest
+            if let latest, let lowest = latest.lowestPercent, lowest < 15, !self.lowBatteryNotified {
+                self.lowBatteryNotified = true
+                self.onLowBattery?("AirPods battery low — \(latest.summary)")
+            }
         }
     }
 
-    private static func currentRoute() -> AudioOutputRoute {
+    nonisolated private static func currentRoute() -> AudioOutputRoute {
         guard let deviceID = defaultOutputDevice() else { return .builtInSpeakers }
         let transport = readUInt32(deviceID, kAudioDevicePropertyTransportType)
             ?? UInt32(kAudioDeviceTransportTypeUnknown)
@@ -288,7 +310,7 @@ final class AudioRouteMonitor: ObservableObject {
         return classify(transport: transport, name: name, manufacturer: manufacturer)
     }
 
-    private static func defaultOutputDevice() -> AudioDeviceID? {
+    nonisolated private static func defaultOutputDevice() -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -308,7 +330,7 @@ final class AudioRouteMonitor: ObservableObject {
         return deviceID
     }
 
-    private static func readUInt32(
+    nonisolated private static func readUInt32(
         _ deviceID: AudioDeviceID,
         _ selector: AudioObjectPropertySelector
     ) -> UInt32? {
@@ -323,7 +345,7 @@ final class AudioRouteMonitor: ObservableObject {
         return status == noErr ? value : nil
     }
 
-    private static func readCFString(
+    nonisolated private static func readCFString(
         _ deviceID: AudioDeviceID,
         _ selector: AudioObjectPropertySelector
     ) -> String? {
@@ -339,7 +361,7 @@ final class AudioRouteMonitor: ObservableObject {
         return value.takeRetainedValue() as String
     }
 
-    static func classify(transport: UInt32, name: String, manufacturer: String) -> AudioOutputRoute {
+    nonisolated static func classify(transport: UInt32, name: String, manufacturer: String) -> AudioOutputRoute {
         let isBluetooth = transport == kAudioDeviceTransportTypeBluetooth
             || transport == kAudioDeviceTransportTypeBluetoothLE
         let lowerName = name.lowercased()

@@ -5,6 +5,7 @@ mod error;
 mod ffmpeg;
 mod hardware;
 mod hls_ingest;
+mod hls_playlist;
 mod hls_proxy;
 mod hls_ring;
 mod http_client;
@@ -18,6 +19,7 @@ mod session;
 mod skip_segments;
 mod store;
 mod stremio;
+mod subtitles;
 mod sync;
 mod tmdb;
 mod up_next;
@@ -44,14 +46,14 @@ use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 
 use crate::debrid::{
-    build_magnet_from_hash_with_sources, configured_debrid_providers, resolve_magnet_via_settings,
-    test_debrid_by_id, P2PStatsResponse, ResolvedDebridLink, TorrServerManager, TorrServerStats,
-    TorrServerStatus, TorrServerTuning,
+    build_magnet_from_hash_with_sources, configured_debrid_providers,
+    enrich_magnet_with_fallback_trackers, resolve_magnet_via_settings, test_debrid_by_id,
+    P2PStatsResponse, ResolvedDebridLink, TorrServerManager, TorrServerStats, TorrServerStatus,
+    TorrServerTuning,
 };
 use crate::downloads::{DownloadManager, DownloadMediaHint};
 use crate::error::ApiError;
 use crate::ffmpeg::ToolPaths;
-use crate::hls_proxy::proxy_stream_url;
 use crate::http_client::HttpClient;
 use crate::iptv::{fetch_and_parse_m3u, IptvChannel};
 use crate::media_servers::test_media_server;
@@ -60,7 +62,7 @@ use crate::plugins::{
     diagnose_repo, fetch_plugin_repo, normalize_repo_url, persist_plugin_diagnostic,
     run_plugin_diagnostic, PluginDiagnostic, PluginRepoProvider, RepoDiagnosticReport,
 };
-use crate::probe::{probe_url, ProbeCache, ProbeReport};
+use crate::probe::{ProbeCache, ProbeReport};
 use crate::provider::{deduplicate_streams_with_count, StreamCandidate, StreamProvider, StreamQuery};
 use crate::session::{SessionManager, SessionResponse};
 use crate::skip_segments::{fetch_skip_segments, SkipSegment};
@@ -89,6 +91,7 @@ struct AppState {
     downloads: DownloadManager,
     torrserver: TorrServerManager,
     imdb_tmdb_cache: std::sync::Arc<tokio::sync::RwLock<HashMap<String, u64>>>,
+    recent_errors: crate::diagnostics::ErrorLogBuffer,
     base_url: String,
 }
 
@@ -366,13 +369,18 @@ struct DeleteDownloadQuery {
 #[tokio::main]
 async fn main() {
     let port = parse_port();
+    let parent_pid = parse_parent_pid();
     let tools = ToolPaths::discover();
     let store = AppStore::load();
     let http = HttpClient::new();
     let downloads = DownloadManager::new(store.clone(), http.clone(), tools.clone());
     let torrserver = TorrServerManager::default();
+    let recent_errors = crate::diagnostics::ErrorLogBuffer::new();
 
     eprintln!("mkv-remux-proxy v0.2 starting on http://127.0.0.1:{port}");
+    if let Some(pid) = parent_pid {
+        eprintln!("  watchdog:  parent pid {pid}");
+    }
     eprintln!("  state:     {}", store.path().display());
     eprintln!(
         "  ffmpeg:    {}",
@@ -397,6 +405,14 @@ async fn main() {
             .as_deref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "not installed (optional for DV P7 -> P8.1)".to_string())
+    );
+    let ca_bundle = crate::ffmpeg::discover_ca_bundle();
+    eprintln!(
+        "  ca_bundle: {}",
+        ca_bundle
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none detected (relying on compiled-in OpenSSL / rustls roots)".to_string())
     );
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -428,6 +444,7 @@ async fn main() {
         sessions
             .set_ring_config(crate::ring_config_from_settings(&settings))
             .await;
+        sessions.set_allow_insecure_tls_fallback(settings.allow_insecure_tls_fallback);
     }
     eprintln!("  hls_ingest: {ingest_base_url} (half-close safe)");
 
@@ -439,6 +456,7 @@ async fn main() {
         downloads,
         torrserver: torrserver.clone(),
         imdb_tmdb_cache: std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        recent_errors,
         base_url: base_url.clone(),
     };
 
@@ -492,6 +510,15 @@ async fn main() {
         .route(
             "/hls/{session_id}/subtitles/{stream_index}",
             get(subtitle_vtt_handler),
+        )
+        .route("/subtitles/convert", post(convert_subtitle_ram_handler))
+        .route(
+            "/hls/{session_id}/subtitles/ram",
+            post(upload_session_ram_subtitle_handler),
+        )
+        .route(
+            "/hls/{session_id}/subtitles/ram/{sub_id}",
+            get(get_session_ram_subtitle_handler),
         )
         .merge(internal_put_router)
         .route(
@@ -550,6 +577,7 @@ async fn main() {
         .route("/torrserver/status", get(torrserver_status_handler))
         .route("/torrserver/stats", get(torrserver_stats_handler))
         .route("/p2p/stats", get(p2p_stats_handler))
+        .route("/p2p/preload", post(p2p_preload_handler))
         .route("/torrserver/start", post(torrserver_start_handler))
         .route("/torrserver/restart", post(torrserver_restart_handler))
         .route("/torrserver/stop", post(torrserver_stop_handler))
@@ -596,8 +624,9 @@ async fn main() {
     let nodelay_listener = NoDelayListener(listener);
     axum::serve(nodelay_listener, app)
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            shutdown_signal(parent_pid).await;
             eprintln!("Shutting down: terminating ffmpeg workers, TorrServer, and temp segments...");
+            shutdown_sessions.cleanup_all().await;
             shutdown_torr.stop().await;
             shutdown_downloads.shutdown().await;
             shutdown_sessions.remove_root_temp_dir().await;
@@ -658,7 +687,62 @@ fn parse_port() -> u16 {
         .unwrap_or(11480)
 }
 
-async fn shutdown_signal() {
+fn parse_parent_pid() -> Option<u32> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--parent-pid" && i + 1 < args.len() {
+            if let Ok(pid) = args[i + 1].parse::<u32>() {
+                return (pid > 0).then_some(pid);
+            }
+        } else if let Some(val) = args[i].strip_prefix("--parent-pid=") {
+            if let Ok(pid) = val.parse::<u32>() {
+                return (pid > 0).then_some(pid);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(unix)]
+fn parent_pid_is_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+    let rc = unsafe { kill(raw_pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // EPERM means the process exists but is owned by another user; ESRCH (3) means exited.
+    std::io::Error::last_os_error().raw_os_error() != Some(3)
+}
+
+#[cfg(not(unix))]
+fn parent_pid_is_alive(_pid: u32) -> bool {
+    true
+}
+
+pub(crate) async fn wait_for_parent_exit(
+    pid: u32,
+    interval: Duration,
+    mut is_alive: impl FnMut(u32) -> bool,
+) {
+    loop {
+        tokio::time::sleep(interval).await;
+        if !is_alive(pid) {
+            return;
+        }
+    }
+}
+
+async fn shutdown_signal(parent_pid: Option<u32>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -672,9 +756,18 @@ async fn shutdown_signal() {
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
+    let parent_exit = async {
+        if let Some(pid) = parent_pid {
+            wait_for_parent_exit(pid, Duration::from_secs(1), parent_pid_is_alive).await;
+            eprintln!("[watchdog] parent pid {pid} exited — initiating clean shutdown");
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+        _ = parent_exit => {},
     }
 }
 
@@ -706,7 +799,15 @@ async fn probe_handler(
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
-    let report = probe_url(state.sessions.tools(), &query.url, &headers).await?;
+    let report = state
+        .sessions
+        .probe_with_tls_fallback(&query.url, &headers)
+        .await
+        .inspect_err(|err| {
+            state
+                .recent_errors
+                .push(format!("[probe:{}] {}", err.code, err.message));
+        })?;
     Ok(Json(report))
 }
 
@@ -758,7 +859,12 @@ async fn create_session_handler(
             !keep_existing,
             &preferred_audio_lang,
         )
-        .await?;
+        .await
+        .inspect_err(|err| {
+            state
+                .recent_errors
+                .push(format!("[session:{}] {}", err.code, err.message));
+        })?;
     state
         .torrserver
         .sync_active_p2p_sessions(state.sessions.active_p2p_count().await)
@@ -857,6 +963,7 @@ async fn diagnostics_handler(
         dovi_rpu_available: tools.dovi_rpu_available,
         dovi_tool_available: tools.dovi_tool.is_some(),
         active_sessions: state.sessions.active_count().await,
+        hardware_profile: Some(settings.hardware_profile_id.clone()),
         playback_mode,
         dynamic_range,
         dv_profile,
@@ -871,6 +978,7 @@ async fn diagnostics_handler(
         p2p_peers: p2p.active_peers,
         p2p_preload_percent: p2p.preload_percent,
         p2p_health: p2p.health,
+        recent_errors: state.recent_errors.snapshot(),
     })
 }
 
@@ -984,6 +1092,66 @@ async fn hls_gen_file_handler(
     Ok(serve_hls_bytes(bytes, &file, &headers))
 }
 
+#[derive(Deserialize)]
+struct ConvertSubtitleBody {
+    #[serde(default)]
+    filename: String,
+    content: String,
+}
+
+#[derive(Serialize)]
+struct UploadRamSubtitleResponse {
+    id: String,
+    url: String,
+    format: String,
+    cue_count: usize,
+}
+
+async fn convert_subtitle_ram_handler(
+    Json(body): Json<ConvertSubtitleBody>,
+) -> Result<Json<crate::subtitles::ConvertedSubtitle>, ApiError> {
+    let converted = crate::subtitles::convert_to_webvtt_in_ram(&body.filename, &body.content)?;
+    Ok(Json(converted))
+}
+
+async fn upload_session_ram_subtitle_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<ConvertSubtitleBody>,
+) -> Result<Json<UploadRamSubtitleResponse>, ApiError> {
+    let converted = crate::subtitles::convert_to_webvtt_in_ram(&body.filename, &body.content)?;
+    let id = make_id("rsub");
+    state
+        .sessions
+        .store_ram_subtitle(&session_id, &id, Bytes::from(converted.vtt.into_bytes()))
+        .await?;
+    let url = format!("{}/hls/{session_id}/subtitles/ram/{id}.vtt", state.base_url);
+    Ok(Json(UploadRamSubtitleResponse {
+        id,
+        url,
+        format: converted.format,
+        cue_count: converted.cue_count,
+    }))
+}
+
+async fn get_session_ram_subtitle_handler(
+    State(state): State<AppState>,
+    Path((session_id, sub_key)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let sub_id = sub_key.strip_suffix(".vtt").unwrap_or(&sub_key);
+    let bytes = state.sessions.get_ram_subtitle(&session_id, sub_id).await?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/vtt; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONNECTION, "keep-alive"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 async fn subtitle_vtt_handler(
     State(state): State<AppState>,
     Path((session_id, stream_key)): Path<(String, String)>,
@@ -1024,7 +1192,7 @@ async fn proxy_stream_handler(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
     let settings = state.store.read(|s| s.settings.clone()).await;
-    proxy_stream_url(
+    crate::hls_proxy::proxy_stream_url_with_tls(
         &state.http,
         &state.base_url,
         &params.url,
@@ -1032,6 +1200,7 @@ async fn proxy_stream_handler(
         &incoming_headers,
         settings.doh_enabled,
         &settings.doh_url,
+        settings.allow_insecure_tls_fallback,
     )
     .await
 }
@@ -1075,9 +1244,13 @@ async fn internal_upstream_proxy_handler(
     }
     forwarded.insert("accept-encoding".to_string(), "identity".to_string());
 
+    let allow_insecure_tls = state
+        .store
+        .read(|s| s.settings.allow_insecure_tls_fallback)
+        .await;
     let resp = state
         .http
-        .get_streaming_resilient(target, &forwarded, 3)
+        .get_streaming_resilient_with_tls(target, &forwarded, 3, allow_insecure_tls)
         .await?;
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -2275,7 +2448,7 @@ async fn resolve_magnet_handler(
     Json(body): Json<ResolveMagnetBody>,
 ) -> Result<Json<ResolvedDebridLink>, ApiError> {
     let magnet = if let Some(m) = body.magnet.filter(|m| !m.trim().is_empty()) {
-        m
+        enrich_magnet_with_fallback_trackers(&m)
     } else if let Some(hash) = body.info_hash.filter(|h| !h.trim().is_empty()) {
         build_magnet_from_hash_with_sources(
             &hash,
@@ -2403,6 +2576,19 @@ async fn torrserver_restart_handler(State(state): State<AppState>) -> Result<Jso
 async fn torrserver_drop_handler(State(state): State<AppState>) -> StatusCode {
     state.torrserver.drop_active_torrent(&state.http).await;
     StatusCode::NO_CONTENT
+}
+
+#[derive(Deserialize)]
+struct PreloadBody {
+    url: String,
+}
+
+async fn p2p_preload_handler(
+    State(state): State<AppState>,
+    Json(body): Json<PreloadBody>,
+) -> StatusCode {
+    state.torrserver.kick_preload(&state.http, &body.url).await;
+    StatusCode::ACCEPTED
 }
 
 async fn torrserver_stop_handler(State(state): State<AppState>) -> Json<TorrServerStatus> {
@@ -2553,6 +2739,9 @@ async fn update_settings_handler(
         .sessions
         .set_ring_config(crate::ring_config_from_settings(&saved))
         .await;
+    state
+        .sessions
+        .set_allow_insecure_tls_fallback(saved.allow_insecure_tls_fallback);
     let _ = state.torrserver.apply_settings_if_running(&tuning).await;
     Ok(Json(saved))
 }
@@ -2831,6 +3020,7 @@ pub(crate) fn serve_hls_bytes(bytes: Bytes, filename: &str, headers: &HeaderMap)
             [
                 (header::CONTENT_TYPE, content_type),
                 (header::CACHE_CONTROL, cache_control),
+                (header::CONNECTION, "keep-alive"),
             ],
             bytes,
         )
@@ -2865,6 +3055,7 @@ pub(crate) fn serve_hls_bytes(bytes: Bytes, filename: &str, headers: &HeaderMap)
     let resp_headers = resp.headers_mut();
     resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    resp_headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
     resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     resp_headers.insert(
         header::CONTENT_LENGTH,

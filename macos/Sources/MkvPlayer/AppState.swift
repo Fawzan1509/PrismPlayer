@@ -74,6 +74,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case playback = "Playback"
     case formatting = "Formatting"
     case sync = "Sync & Home"
+    case updates = "Updates"
 
     var id: String { rawValue }
     var icon: String {
@@ -83,6 +84,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .playback: return "play.rectangle"
         case .formatting: return "slider.horizontal.3"
         case .sync: return "arrow.triangle.2.circlepath"
+        case .updates: return "arrow.down.circle"
         }
     }
 }
@@ -244,6 +246,7 @@ final class AppState: ObservableObject {
     // Shared proxy + player
     let proxy: ProxyClient
     let playerVM: PlayerViewModel
+    let updater = AppUpdater()
     let miniPlayer = MiniPlayerController()
     private var memoryPressureGuard: MemoryPressureGuard?
     private var bufferUpdateTask: Task<Void, Never>?
@@ -254,6 +257,10 @@ final class AppState: ObservableObject {
         self.proxy = proxy
         self.playerVM = PlayerViewModel(proxy: proxy)
         self.memoryPressureGuard = MemoryPressureGuard(proxy: proxy)
+        let playerVMRef = self.playerVM
+        self.memoryPressureGuard?.onCriticalChange = { [weak playerVMRef] critical in
+            playerVMRef?.setMemoryPressureCritical(critical)
+        }
         self.filterMaxSizeGB = formatting.defaultMaxSizeGB
         self.streamSortMode = StreamSortMode(rawValue: formatting.defaultSort) ?? .bestMatch
 
@@ -270,7 +277,7 @@ final class AppState: ObservableObject {
             var ctx = currentContext
             ctx.isHlsDirect = fallback.isHls
             ctx.headers = fallback.headers
-            self.launchPlayer(url: url, context: ctx)
+            self.launchPlayer(url: url, context: ctx, fromFailover: true)
         }
         playerVM.onRequestClose = { [weak self] in
             self?.closePlayerOverlay()
@@ -660,7 +667,9 @@ final class AppState: ObservableObject {
 
     func playStreamCandidate(_ candidate: StreamCandidate, resumeSeconds: Double = 0) {
         guard let details = selectedDetails else { return }
-        let fallbacks = filteredStreams.filter { $0.id != candidate.id && $0.url != nil }
+        // Use the server's hardware-filtered stream list for failover so local UI chips
+        // (resolution/size/language filters) never drop a valid fallback stream.
+        let fallbacks = availableStreams.filter { $0.id != candidate.id && ($0.url?.isEmpty == false) }
         let context = PlaybackContext(
             title: details.name,
             imdbId: details.id,
@@ -934,6 +943,7 @@ final class AppState: ObservableObject {
                 ctx.isHlsDirect = first.isHls
                 ctx.headers = first.headers
                 ctx.initialSeekSeconds = 0
+                ctx.fallbackCandidates = resp.streams.filter { $0.id != first.id && ($0.url?.isEmpty == false) }
                 launchPlayer(url: first.url!, context: ctx)
             } catch {
                 guard isLaunchIntentCurrent(gen) else { return }
@@ -954,7 +964,7 @@ final class AppState: ObservableObject {
         gen == launchGeneration
     }
 
-    private func launchPlayer(url: String, context: PlaybackContext) {
+    private func launchPlayer(url: String, context: PlaybackContext, fromFailover: Bool = false) {
         // Ignore duplicate taps on the same entry while its session is still starting.
         if isShowingPlayer && playerVM.isLoading && playerVM.urlInput == url {
             return
@@ -964,7 +974,7 @@ final class AppState: ObservableObject {
         isMiniPlayerOpen = false
         isShowingPlayer = true
         playerVM.urlInput = url
-        playerVM.startStream(url, context: context)
+        playerVM.startStream(url, context: context, fromFailover: fromFailover)
     }
 
     func closePlayerOverlay() {
@@ -1637,7 +1647,7 @@ final class AppState: ObservableObject {
         settings.ramBufferLimitMb = recommendedRamBufferMb()
         settings.ramRewindPercent = 15
         settings.avplayerForwardBufferSec = 90
-        settings.torrserverCacheMb = 256
+        settings.torrserverCacheMb = 512
         settings.prebufferWhilePaused = true
         ramBufferInputText = "\(settings.ramBufferLimitMb)"
         torrCacheInputText = "\(settings.torrserverCacheMb)"
@@ -1657,6 +1667,18 @@ final class AppState: ObservableObject {
                 bannerInfo = "Copied diagnostics to clipboard (secrets redacted)."
             } else {
                 bannerError = "Could not copy diagnostics to clipboard."
+            }
+        }
+    }
+
+    func exportDiagnostics() {
+        Task {
+            if let saved = await DiagnosticsExporter.saveRedactedReport(
+                proxy: proxy,
+                player: playerVM.player,
+                metrics: playerVM.metricsTracker
+            ) {
+                bannerInfo = "Exported redacted report to \(saved.lastPathComponent)."
             }
         }
     }

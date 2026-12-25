@@ -15,6 +15,8 @@ use crate::http_client::HttpClient;
 /// our 127.0.0.1 proxy) and streams segments with full HTTP `Range` / `206 Partial Content`,
 /// `Content-Range`, `Content-Length`, and `Accept-Ranges` forwarding so Apple `AVPlayer`
 /// handles fMP4 HLS and `#EXT-X-BYTERANGE` streams natively.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub async fn proxy_stream_url(
     http: &HttpClient,
     base_url: &str,
@@ -23,6 +25,30 @@ pub async fn proxy_stream_url(
     incoming_headers: &HeaderMap,
     doh_enabled: bool,
     doh_url: &str,
+) -> Result<Response, ApiError> {
+    proxy_stream_url_with_tls(
+        http,
+        base_url,
+        target_url,
+        headers,
+        incoming_headers,
+        doh_enabled,
+        doh_url,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn proxy_stream_url_with_tls(
+    http: &HttpClient,
+    base_url: &str,
+    target_url: &str,
+    headers: &HashMap<String, String>,
+    incoming_headers: &HeaderMap,
+    doh_enabled: bool,
+    doh_url: &str,
+    allow_insecure_tls: bool,
 ) -> Result<Response, ApiError> {
     let mut merged = headers.clone();
     // Forward byte-range and conditional headers from AVPlayer so #EXT-X-BYTERANGE
@@ -47,7 +73,8 @@ pub async fn proxy_stream_url(
         http.get_with_doh_resilient(target_url, &merged, doh_enabled, doh_url, Duration::from_secs(20))
             .await?
     } else {
-        http.get_streaming_resilient(target_url, &merged, 3).await?
+        http.get_streaming_resilient_with_tls(target_url, &merged, 3, allow_insecure_tls)
+            .await?
     };
 
     let status = resp.status();

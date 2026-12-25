@@ -126,6 +126,31 @@ final class ProxyClient {
         return try await sendJSON("session/\(sessionId)/seek", method: "POST", body: body)
     }
 
+    func convertSubtitleInRAM(filename: String, content: String) async throws -> String {
+        struct Req: Encodable {
+            let filename: String
+            let content: String
+        }
+        struct Resp: Decodable {
+            let vtt: String
+        }
+        let resp: Resp = try await sendJSON("subtitles/convert", method: "POST", body: Req(filename: filename, content: content))
+        return resp.vtt
+    }
+
+    func uploadSessionRamSubtitle(sessionId: String, filename: String, content: String) async throws -> URL {
+        struct Req: Encodable {
+            let filename: String
+            let content: String
+        }
+        struct Resp: Decodable {
+            let url: String
+        }
+        let resp: Resp = try await sendJSON("hls/\(sessionId)/subtitles/ram", method: "POST", body: Req(filename: filename, content: content))
+        guard let url = URL(string: resp.url) else { throw ProxyClientError.invalidURL }
+        return url
+    }
+
     func fetchSubtitleVTT(sessionId: String, streamIndex: Int) async throws -> String {
         let url = baseURL.appendingPathComponent("hls/\(sessionId)/subtitles/\(streamIndex).vtt")
         let (data, response) = try await urlSession.data(from: url)
@@ -557,6 +582,15 @@ final class ProxyClient {
         try? await sendEmpty("torrserver/drop", method: "POST")
     }
 
+    /// Kicks TorrServer piece fetching as soon as a P2P `/stream` URL is selected.
+    func preloadTorrent(url rawURL: String) async {
+        var req = URLRequest(url: baseURL.appendingPathComponent("p2p/preload"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONEncoder().encode(["url": rawURL])
+        _ = try? await urlSession.data(for: req)
+    }
+
     func fetchTorrServerStats(hash: String? = nil) async -> TorrServerStats? {
         let items = hash.map { [URLQueryItem(name: "hash", value: $0)] } ?? []
         let url = items.isEmpty ? baseURL.appendingPathComponent("torrserver/stats") : urlWithQuery("torrserver/stats", items: items)
@@ -618,8 +652,11 @@ final class ProxyClient {
     private func startManagedProxy(binaryURL: URL) throws {
         let proc = Process()
         proc.executableURL = binaryURL
+        let parentPid = ProcessInfo.processInfo.processIdentifier
         if let port = baseURL.port {
-            proc.arguments = ["--port", "\(port)"]
+            proc.arguments = ["--port", "\(port)", "--parent-pid", "\(parentPid)"]
+        } else {
+            proc.arguments = ["--parent-pid", "\(parentPid)"]
         }
         var env = ProcessInfo.processInfo.environment
         if env["TORRSERVER_BIN"] == nil,

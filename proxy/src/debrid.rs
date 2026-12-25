@@ -403,6 +403,14 @@ async fn resolve_torbox(http: &HttpClient, magnet: &str, api_key: &str) -> Resul
     })
 }
 
+/// P2P ramp-up defaults. Cache stays bounded (512 MB default, 1024 MB max) while
+/// 95% read-ahead and 25% preload keep TorrServer fetching ahead of playback.
+pub const TORRSERVER_DEFAULT_CACHE_MB: u64 = 512;
+pub const TORRSERVER_READER_READAHEAD: u64 = 95;
+pub const TORRSERVER_DEFAULT_PRELOAD_CACHE: u64 = 25;
+pub const TORRSERVER_DEFAULT_CONNECTIONS_LIMIT: u64 = 100;
+pub const TORRSERVER_MIN_CONNECTIONS_LIMIT: u64 = 40;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TorrServerTuning {
     pub cache_size_bytes: u64,
@@ -414,9 +422,9 @@ pub struct TorrServerTuning {
 impl Default for TorrServerTuning {
     fn default() -> Self {
         Self {
-            cache_size_bytes: 268_435_456, // 256 MB
-            preload_cache: 15,
-            connections_limit: 100,
+            cache_size_bytes: TORRSERVER_DEFAULT_CACHE_MB * 1024 * 1024,
+            preload_cache: TORRSERVER_DEFAULT_PRELOAD_CACHE,
+            connections_limit: TORRSERVER_DEFAULT_CONNECTIONS_LIMIT,
             force_encrypt: false,
         }
     }
@@ -426,10 +434,12 @@ impl From<&AppSettings> for TorrServerTuning {
     fn from(s: &AppSettings) -> Self {
         let cache_mb = match s.torrserver_cache_mb {
             64..=1024 => s.torrserver_cache_mb,
-            _ => 256,
+            _ => TORRSERVER_DEFAULT_CACHE_MB,
         };
         let preload = s.torrserver_preload_cache.clamp(5, 50);
-        let conns = s.torrserver_connections_limit.clamp(25, 300);
+        let conns = s
+            .torrserver_connections_limit
+            .clamp(TORRSERVER_MIN_CONNECTIONS_LIMIT, 300);
         Self {
             cache_size_bytes: cache_mb * 1024 * 1024,
             preload_cache: preload,
@@ -448,7 +458,7 @@ pub fn merge_torrserver_settings(
     let mut map = existing.as_object().cloned().unwrap_or_default();
     map.insert("CacheSize".to_string(), serde_json::json!(tuning.cache_size_bytes));
     map.insert("PreloadCache".to_string(), serde_json::json!(tuning.preload_cache));
-    map.insert("ReaderReadAHead".to_string(), serde_json::json!(95));
+    map.insert("ReaderReadAHead".to_string(), serde_json::json!(TORRSERVER_READER_READAHEAD));
     map.insert("ConnectionsLimit".to_string(), serde_json::json!(tuning.connections_limit));
     map.insert("UseDisk".to_string(), serde_json::json!(false));
     map.insert("RetrackersMode".to_string(), serde_json::json!(1));
@@ -642,6 +652,7 @@ struct TorrServerInner {
     active_hash: Option<String>,
     active_p2p_sessions: usize,
     last_active_at: Option<tokio::time::Instant>,
+    last_preload_at: Option<tokio::time::Instant>,
     speed_history: std::collections::VecDeque<f64>,
     state: String,
     last_error: Option<String>,
@@ -666,6 +677,7 @@ impl Default for TorrServerInner {
             active_hash: None,
             active_p2p_sessions: 0,
             last_active_at: None,
+            last_preload_at: None,
             speed_history: std::collections::VecDeque::with_capacity(3),
             state: "ready".to_string(),
             last_error: None,
@@ -1188,16 +1200,68 @@ impl TorrServerManager {
                 .unwrap_or(1)
         };
 
-        Ok(format!(
+        let stream_url = format!(
             "{base}/stream?link={}&index={resolved_index}&play",
             encode_param(magnet)
-        ))
+        );
+        // Start TorrServer piece fetching before Swift probes/creates the ffmpeg session.
+        self.kick_preload(http, &stream_url).await;
+        Ok(stream_url)
+    }
+
+    /// Starts TorrServer piece fetching for a `/stream` URL immediately. Registers its hash
+    /// as the active torrent, drops a different previous torrent first, and reads a small
+    /// range in the background so TorrServer keeps the preload reader alive.
+    pub async fn kick_preload(&self, http: &HttpClient, stream_url: &str) {
+        let Some(preload_url) = build_torrserver_preload_url(stream_url) else {
+            return;
+        };
+        let new_hash = info_hash_from_torrserver_stream_url(stream_url);
+        let (drop_target, spawn_preload) = {
+            let mut inner = self.inner.lock().await;
+            let base = inner.managed.as_ref().map(|m| format!("http://127.0.0.1:{}", m.port));
+            let mut drop_target = None;
+            let mut spawn_preload = true;
+            let recent_preload = inner
+                .last_preload_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+            if let Some(ref nh) = new_hash {
+                if inner.active_hash.as_deref() != Some(nh.as_str()) {
+                    inner.speed_history.clear();
+                    if let Some(ref base_url) = base {
+                        if let Some(prev) = inner.active_hash.clone() {
+                            drop_target = Some((prev, base_url.clone()));
+                        }
+                    }
+                } else if recent_preload {
+                    spawn_preload = false;
+                }
+                inner.active_hash = Some(nh.clone());
+                inner.last_active_at = Some(tokio::time::Instant::now());
+            } else if recent_preload {
+                spawn_preload = false;
+            }
+            if spawn_preload {
+                inner.last_preload_at = Some(tokio::time::Instant::now());
+            }
+            (drop_target, spawn_preload)
+        };
+        if let Some((prev_hash, base)) = drop_target {
+            drop_torrent_http(http.raw(), &base, &prev_hash).await;
+        }
+        if spawn_preload {
+            let client = http.raw().clone();
+            tokio::spawn(async move {
+                drain_preload_stream(&client, &preload_url).await;
+            });
+        }
     }
 
     pub async fn drop_active_torrent(&self, http: &HttpClient) {
         let target = {
             let mut inner = self.inner.lock().await;
             let hash = inner.active_hash.take();
+            inner.last_preload_at = None;
             let base = inner.managed.as_ref().map(|m| format!("http://127.0.0.1:{}", m.port));
             hash.zip(base)
         };
@@ -1497,7 +1561,107 @@ const FALLBACK_TRACKERS: &[&str] = &[
     "udp://explodie.org:6969/announce",
     "udp://exodus.desync.com:6969/announce",
     "http://tracker.openbittorrent.com:80/announce",
+    "udp://tracker.tamersunion.org:443/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://opentracker.io:6969/announce",
+    "https://tracker.gbitt.info:443/announce",
+    "udp://tracker1.bt.moack.co.kr:80/announce",
 ];
+
+/// Adds fallback public trackers to a magnet that already arrived as a magnet URI but has
+/// fewer than three trackers, without duplicating existing `tr` entries.
+pub fn enrich_magnet_with_fallback_trackers(magnet: &str) -> String {
+    let trimmed = magnet.trim();
+    let existing = url::Url::parse(trimmed)
+        .ok()
+        .map(|u| {
+            u.query_pairs()
+                .filter(|(k, _)| k == "tr")
+                .map(|(_, v)| v.to_ascii_lowercase())
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+    if existing.len() >= 3 {
+        return trimmed.to_string();
+    }
+    let mut out = trimmed.to_string();
+    let separator = if out.contains('?') { '&' } else { '?' };
+    for tracker in FALLBACK_TRACKERS {
+        if existing.contains(&tracker.to_ascii_lowercase()) {
+            continue;
+        }
+        if out.contains(&format!("tr={}", encode_param(tracker))) {
+            continue;
+        }
+        out.push(separator);
+        out.push_str("tr=");
+        out.push_str(&encode_param(tracker));
+    }
+    out
+}
+
+pub(crate) fn build_torrserver_preload_url(stream_url: &str) -> Option<String> {
+    if !is_torrserver_stream_url(stream_url) {
+        return None;
+    }
+    let parsed = url::Url::parse(stream_url).ok()?;
+    let link = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "link")
+        .map(|(_, v)| v.into_owned())?;
+    let index = parsed
+        .query_pairs()
+        .find(|(k, v)| k == "index" && !v.is_empty())
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| "1".to_string());
+    let base = stream_url.split('?').next()?;
+    Some(format!(
+        "{base}?link={}&index={}&preload",
+        encode_param(&link),
+        encode_param(&index)
+    ))
+}
+
+fn info_hash_from_torrserver_stream_url(stream_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(stream_url).ok()?;
+    let link = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "link")
+        .map(|(_, v)| v.into_owned())?;
+    if let Some(hash) = extract_info_hash_from_magnet(&link) {
+        return Some(hash);
+    }
+    let trimmed = link.trim().to_ascii_lowercase();
+    if (trimmed.len() == 40 && trimmed.chars().all(|c| c.is_ascii_hexdigit()))
+        || (trimmed.len() == 32 && trimmed.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        return Some(trimmed);
+    }
+    None
+}
+
+async fn drain_preload_stream(client: &reqwest::Client, preload_url: &str) {
+    let Ok(mut resp) = client
+        .get(preload_url)
+        .header(reqwest::header::RANGE, "bytes=0-262143")
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    else {
+        return;
+    };
+    if !resp.status().is_success() {
+        return;
+    }
+    // Keep reading briefly so TorrServer does not cancel the preload reader on disconnect.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), resp.chunk()).await {
+            Ok(Ok(Some(_))) => continue,
+            _ => break,
+        }
+    }
+}
 
 /// Builds an enriched magnet URI preserving Stremio `sources` tracker entries and appending
 /// a deduplicated list of reliable public UDP/HTTP fallback trackers.

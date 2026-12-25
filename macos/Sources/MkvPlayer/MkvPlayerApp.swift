@@ -40,6 +40,10 @@ struct MkvPlayerApp: App {
                     appDelegate.onTerminate = {
                         state.shutdownSync()
                     }
+                    state.updater.onPrepareTermination = { [weak state] in
+                        state?.shutdownSync()
+                    }
+                    state.updater.checkAutomaticallyOnLaunchIfNeeded()
                     appDelegate.onOpenURLs = { urls in
                         for url in urls {
                             state.handleIncomingURL(url)
@@ -49,6 +53,11 @@ struct MkvPlayerApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    appState.updater.checkForUpdates(manual: true)
+                }
+            }
             CommandGroup(replacing: .pasteboard) {
                 Button("Cut") {
                     NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil)

@@ -1,4 +1,5 @@
 import Foundation
+import MkvPlayerCore
 
 struct HealthResponse: Decodable {
     let ok: Bool
@@ -60,6 +61,9 @@ struct RingStats: Decodable {
     let evictedSegments: Int
     let committedSegments: Int
     let endlistReceived: Bool
+    let fullWaits: Int?
+    let emptyWaits: Int?
+    let overflowEvictions: Int?
 
     enum CodingKeys: String, CodingKey {
         case bufferedSegments = "buffered_segments"
@@ -74,6 +78,9 @@ struct RingStats: Decodable {
         case evictedSegments = "evicted_segments"
         case committedSegments = "committed_segments"
         case endlistReceived = "endlist_received"
+        case fullWaits = "full_waits"
+        case emptyWaits = "empty_waits"
+        case overflowEvictions = "overflow_evictions"
     }
 }
 
@@ -147,6 +154,7 @@ struct BackendDiagnosticsResponse: Decodable {
     let doviRpuAvailable: Bool
     let doviToolAvailable: Bool
     let activeSessions: Int
+    let hardwareProfile: String?
     let playbackMode: String?
     let dynamicRange: String?
     let dvProfile: Int?
@@ -161,6 +169,7 @@ struct BackendDiagnosticsResponse: Decodable {
     let p2pPeers: Int?
     let p2pPreloadPercent: Double?
     let p2pHealth: String?
+    let recentErrors: [String]?
 
     enum CodingKeys: String, CodingKey {
         case app, version, arch, os
@@ -168,6 +177,7 @@ struct BackendDiagnosticsResponse: Decodable {
         case doviRpuAvailable = "dovi_rpu_available"
         case doviToolAvailable = "dovi_tool_available"
         case activeSessions = "active_sessions"
+        case hardwareProfile = "hardware_profile"
         case playbackMode = "playback_mode"
         case dynamicRange = "dynamic_range"
         case dvProfile = "dv_profile"
@@ -182,6 +192,7 @@ struct BackendDiagnosticsResponse: Decodable {
         case p2pPeers = "p2p_peers"
         case p2pPreloadPercent = "p2p_preload_percent"
         case p2pHealth = "p2p_health"
+        case recentErrors = "recent_errors"
     }
 }
 
@@ -484,8 +495,8 @@ struct AppSettings: Codable {
     var torrserverPort: Int = 8090
     var torrserverPrestart: Bool = false
     var torrserverIdleSleepSecs: Int = 300
-    var torrserverCacheMb: Int = 256
-    var torrserverPreloadCache: Int = 15
+    var torrserverCacheMb: Int = 512
+    var torrserverPreloadCache: Int = 25
     var torrserverConnectionsLimit: Int = 100
     var torrserverForceEncrypt: Bool = false
     var audioFallback: String = "eac3" // "eac3" | "alac"
@@ -495,6 +506,8 @@ struct AppSettings: Codable {
     var audioOutputPresets: AudioOutputPresets = AudioOutputPresets()
     var subtitleFontSize: Double = 21.0
     var subtitleBgOpacity: Double = 0.65
+    var subtitleHdrBrightness: Double = 0.75
+    var seriesTrackPrefs: [String: SeriesTrackPreference] = [:]
     var downloadDir: String = ""
     var traktClientId: String = ""
     var traktAccessToken: String = ""
@@ -522,6 +535,7 @@ struct AppSettings: Codable {
     var ramRewindPercent: Int = 15
     var avplayerForwardBufferSec: Int = 90
     var prebufferWhilePaused: Bool = true
+    var allowInsecureTlsFallback: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case dohEnabled = "doh_enabled"
@@ -558,6 +572,8 @@ struct AppSettings: Codable {
         case audioOutputPresets = "audio_output_presets"
         case subtitleFontSize = "subtitle_font_size"
         case subtitleBgOpacity = "subtitle_bg_opacity"
+        case subtitleHdrBrightness = "subtitle_hdr_brightness"
+        case seriesTrackPrefs = "series_track_prefs"
         case downloadDir = "download_dir"
         case traktClientId = "trakt_client_id"
         case traktAccessToken = "trakt_access_token"
@@ -585,6 +601,7 @@ struct AppSettings: Codable {
         case ramRewindPercent = "ram_rewind_percent"
         case avplayerForwardBufferSec = "avplayer_forward_buffer_sec"
         case prebufferWhilePaused = "prebuffer_while_paused"
+        case allowInsecureTlsFallback = "allow_insecure_tls_fallback"
     }
 }
 

@@ -14,6 +14,8 @@ DerivedData/
 
 # Packaged output
 dist/
+*.dmg
+*.zip
 
 # OS and editor junk
 .DS_Store
@@ -28,6 +30,7 @@ Thumbs.db
 *.m4s
 *.m3u8
 *.tmp
+*.part
 *.corrupt
 *.json.corrupt
 

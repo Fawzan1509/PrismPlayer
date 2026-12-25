@@ -9,6 +9,7 @@ final class ImagePipeline: @unchecked Sendable {
     static let shared = ImagePipeline()
 
     private let memoryCache = NSCache<NSString, NSImage>()
+    private let tintCache = NSCache<NSString, NSColor>()
     private let diskDir: URL
     private let maxDiskBytes: Int64 = 250 * 1024 * 1024
     private let urlSession: URLSession
@@ -16,6 +17,7 @@ final class ImagePipeline: @unchecked Sendable {
 
     private init() {
         memoryCache.totalCostLimit = 120 * 1024 * 1024 // 120 MB RAM cap
+        tintCache.countLimit = 200
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         diskDir = caches.appendingPathComponent("PrismPlayer/Images", isDirectory: true)
@@ -127,6 +129,73 @@ final class ImagePipeline: @unchecked Sendable {
                 cont.resume(returning: img)
             }
         }
+    }
+
+    /// Samples a muted dominant accent color from the downsampled poster image off the main thread.
+    func dominantTintColor(for url: URL) async -> Color? {
+        let key = url.absoluteString as NSString
+        if let cached = tintCache.object(forKey: key) {
+            return Color(nsColor: cached)
+        }
+        guard let img = await loadImage(url: url, targetPixelSize: 64) else {
+            return nil
+        }
+        let sampled: NSColor? = await withCheckedContinuation { cont in
+            ioQueue.async {
+                guard let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                let side = 16
+                var pixels = [UInt8](repeating: 0, count: side * side * 4)
+                guard let ctx = CGContext(
+                    data: &pixels,
+                    width: side,
+                    height: side,
+                    bitsPerComponent: 8,
+                    bytesPerRow: side * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                ctx.interpolationQuality = .low
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+                var rSum = 0.0, gSum = 0.0, bSum = 0.0, wSum = 0.0
+                for i in stride(from: 0, to: pixels.count, by: 4) {
+                    let r = Double(pixels[i]) / 255.0
+                    let g = Double(pixels[i + 1]) / 255.0
+                    let b = Double(pixels[i + 2]) / 255.0
+                    let maxC = max(r, max(g, b))
+                    let minC = min(r, min(g, b))
+                    let sat = maxC > 0 ? (maxC - minC) / maxC : 0
+                    // Skip near-black / near-white pixels and gently weight saturated tones.
+                    if maxC < 0.12 || minC > 0.90 { continue }
+                    let weight = 0.25 + sat * 2.0
+                    rSum += r * weight
+                    gSum += g * weight
+                    bSum += b * weight
+                    wSum += weight
+                }
+                guard wSum > 0 else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                let muted = NSColor(
+                    calibratedRed: min(0.85, (rSum / wSum) * 0.72),
+                    green: min(0.85, (gSum / wSum) * 0.72),
+                    blue: min(0.85, (bSum / wSum) * 0.72),
+                    alpha: 1.0
+                )
+                cont.resume(returning: muted)
+            }
+        }
+        if let sampled {
+            tintCache.setObject(sampled, forKey: key)
+            return Color(nsColor: sampled)
+        }
+        return nil
     }
 
     private func estimateCost(_ img: NSImage) -> Int {

@@ -18,6 +18,29 @@ fn is_transient_transport_error(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect() || err.is_request()
 }
 
+fn error_chain_string(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut src = err.source();
+    while let Some(cause) = src {
+        parts.push(cause.to_string());
+        src = cause.source();
+    }
+    parts.join(": ")
+}
+
+fn is_reqwest_tls_error(err: &reqwest::Error) -> bool {
+    let lc = error_chain_string(err).to_ascii_lowercase();
+    lc.contains("invalid peer certificate")
+        || lc.contains("unknown issuer")
+        || lc.contains("certificate verify failed")
+        || lc.contains("bad certificate")
+        || lc.contains("expired")
+        || lc.contains("not valid for name")
+        || lc.contains("invalidcertificate")
+        || lc.contains("tls")
+        || lc.contains("ssl")
+}
+
 fn retry_backoff(attempt: usize) -> Duration {
     // Short bounded backoff: 250ms, 600ms, 1200ms.
     let ms = match attempt {
@@ -36,6 +59,7 @@ pub struct HttpClient {
     doh_client: Client,
     plugin_client: Client,
     stream_client: Client,
+    insecure_stream_client: Client,
 }
 
 #[derive(Deserialize)]
@@ -99,11 +123,26 @@ impl HttpClient {
             .build()
             .unwrap_or_else(|_| Client::new());
 
+        // Strictly off-by-default fallback client used ONLY when the user enables
+        // `allow_insecure_tls_fallback` in Settings and strict TLS verification fails.
+        let insecure_stream_client = Client::builder()
+            .user_agent("MkvPlayer/0.2 (macOS; Apple Silicon)")
+            .danger_accept_invalid_certs(true)
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::limited(6))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+
         Self {
             inner,
             doh_client,
             plugin_client,
             stream_client,
+            insecure_stream_client,
         }
     }
 
@@ -224,15 +263,31 @@ impl HttpClient {
     /// Retrying streaming GET (no total-request timeout, 30s read timeout). Used for
     /// media pass-through and HLS segments so upstream 5xx/timeouts/connection
     /// resets are retried with short backoff before any body bytes are sent.
+    #[allow(dead_code)]
     pub async fn get_streaming_resilient(
         &self,
         url_str: &str,
         headers: &HashMap<String, String>,
         max_attempts: usize,
     ) -> Result<Response, ApiError> {
+        self.get_streaming_resilient_with_tls(url_str, headers, max_attempts, false)
+            .await
+    }
+
+    /// Retrying streaming GET with strict TLS verification by default. Only falls back
+    /// to `insecure_stream_client` if `allow_insecure_tls` is explicitly true AND the
+    /// strict handshake fails with a certificate verification error.
+    pub async fn get_streaming_resilient_with_tls(
+        &self,
+        url_str: &str,
+        headers: &HashMap<String, String>,
+        max_attempts: usize,
+        allow_insecure_tls: bool,
+    ) -> Result<Response, ApiError> {
         let hdrs = build_header_map(headers);
         let attempts = max_attempts.max(1);
         let mut last_detail = String::new();
+        let safe_url = crate::ffmpeg::sanitize_presigned_urls(url_str);
         for attempt in 0..attempts {
             match self
                 .stream_client
@@ -254,7 +309,39 @@ impl HttpClient {
                     return Ok(resp);
                 }
                 Err(err) => {
-                    last_detail = err.to_string();
+                    let err_text = crate::ffmpeg::sanitize_presigned_urls(&error_chain_string(&err));
+                    last_detail = err_text.clone();
+                    if is_reqwest_tls_error(&err) {
+                        eprintln!(
+                            "[upstream] TLS verify failed (code=tls_verify_failed) for {safe_url}: {err_text}"
+                        );
+                        if allow_insecure_tls {
+                            eprintln!(
+                                "[upstream] WARNING: retrying {safe_url} with allow_insecure_tls_fallback=true"
+                            );
+                            return self
+                                .insecure_stream_client
+                                .get(url_str)
+                                .headers(hdrs)
+                                .send()
+                                .await
+                                .map_err(|fb_err| {
+                                    let fb_text = crate::ffmpeg::sanitize_presigned_urls(
+                                        &error_chain_string(&fb_err),
+                                    );
+                                    ApiError::bad_gateway(
+                                        "upstream_proxy_failed",
+                                        format!("Upstream media request failed: {fb_text}"),
+                                    )
+                                });
+                        }
+                        return Err(ApiError::bad_gateway(
+                            "tls_verify_failed",
+                            format!(
+                                "TLS certificate verification failed for {safe_url}: {err_text}. Try retrying, picking another stream, or enabling Allow insecure TLS fallback in Settings -> Debrid & Servers."
+                            ),
+                        ));
+                    }
                     if attempt + 1 < attempts && is_transient_transport_error(&err) {
                         eprintln!(
                             "[upstream] transient error ({last_detail}), retry {}/{attempts}",
@@ -265,7 +352,7 @@ impl HttpClient {
                     }
                     return Err(ApiError::bad_gateway(
                         "upstream_proxy_failed",
-                        format!("Upstream media request failed: {err}"),
+                        format!("Upstream media request failed: {err_text}"),
                     ));
                 }
             }

@@ -444,6 +444,8 @@ struct FfprobeDisposition {
     default: i32,
     #[serde(default)]
     forced: i32,
+    #[serde(default)]
+    attached_pic: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -476,10 +478,27 @@ pub fn validate_stream_url(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
+pub const NO_VIDEO_STREAM_MESSAGE: &str =
+    "Source returned no video stream yet — try another stream.";
+
+fn is_cover_art_codec(codec: &str) -> bool {
+    matches!(codec, "mjpeg" | "png" | "bmp" | "webp" | "gif" | "tiff")
+}
+
+#[allow(dead_code)]
 pub async fn probe_url(
     tools: &ToolPaths,
     raw_url: &str,
     headers: &HashMap<String, String>,
+) -> Result<ProbeReport, ApiError> {
+    probe_url_with_tls(tools, raw_url, headers, false).await
+}
+
+pub async fn probe_url_with_tls(
+    tools: &ToolPaths,
+    raw_url: &str,
+    headers: &HashMap<String, String>,
+    allow_insecure_tls: bool,
 ) -> Result<ProbeReport, ApiError> {
     let url = validate_stream_url(raw_url)?;
     let ffprobe = tools.ffprobe.as_ref().ok_or_else(|| {
@@ -490,18 +509,94 @@ pub async fn probe_url(
     })?;
 
     let is_p2p = crate::debrid::is_torrserver_stream_url(&url);
-    let parsed = if is_p2p {
-        let fast = run_ffprobe_once(ffprobe, &url, headers, "4000000", "8M").await;
-        match fast {
-            Ok(p) if p.streams.iter().any(|s| s.codec_type.as_deref() == Some("video"))
-                && p.streams.iter().any(|s| s.codec_type.as_deref() == Some("audio")) => p,
-            _ => run_ffprobe_once(ffprobe, &url, headers, "10000000", "16000000").await?,
-        }
+    // Retry transient/non-video responses (HTML error pages, 0-byte reads, slow P2P
+    // initial probes) with deeper analysis before failing with an actionable message.
+    let attempts: [(&str, &str, u64); 3] = if is_p2p {
+        [
+            ("4000000", "8000000", 0),
+            ("10000000", "16000000", 1200),
+            ("20000000", "32000000", 2500),
+        ]
     } else {
-        run_ffprobe_once(ffprobe, &url, headers, "10000000", "16000000").await?
+        [
+            ("10000000", "16000000", 0),
+            ("20000000", "32000000", 400),
+            ("30000000", "48000000", 900),
+        ]
     };
 
-    build_report(url, parsed, tools.dovi_tool.is_some(), tools.dovi_rpu_available)
+    let mut last_error: Option<ApiError> = None;
+    for (index, (analyzeduration, probesize, delay_ms)) in attempts.iter().enumerate() {
+        if *delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+        }
+        match run_ffprobe_once(
+            ffprobe,
+            &url,
+            headers,
+            analyzeduration,
+            probesize,
+            allow_insecure_tls,
+        )
+        .await
+        {
+            Ok(parsed) => {
+                let has_video = parsed.streams.iter().any(|s| {
+                    s.codec_type.as_deref() == Some("video")
+                        && !s.disposition.as_ref().is_some_and(|d| d.attached_pic == 1)
+                        && !is_cover_art_codec(s.codec_name.as_deref().unwrap_or(""))
+                });
+                let has_audio = parsed
+                    .streams
+                    .iter()
+                    .any(|s| s.codec_type.as_deref() == Some("audio"));
+                // Fast P2P probe can return video before the audio track is demuxed; retry deeper.
+                if is_p2p && index == 0 && has_video && !has_audio {
+                    last_error = Some(ApiError::unprocessable(
+                        "no_video_stream",
+                        NO_VIDEO_STREAM_MESSAGE,
+                    ));
+                    continue;
+                }
+                match build_report(
+                    url.clone(),
+                    parsed,
+                    tools.dovi_tool.is_some(),
+                    tools.dovi_rpu_available,
+                ) {
+                    Ok(report) => return Ok(report),
+                    Err(err) => last_error = Some(err),
+                }
+            }
+            Err(err) => {
+                if matches!(
+                    err.code,
+                    "missing_ffprobe" | "ffprobe_spawn_failed" | "tls_verify_failed"
+                ) {
+                    return Err(err);
+                }
+                last_error = Some(err);
+            }
+        }
+    }
+
+    let err = last_error.unwrap_or_else(|| {
+        ApiError::unprocessable("no_video_stream", NO_VIDEO_STREAM_MESSAGE)
+    });
+    eprintln!(
+        "[probe] Exhausted probe retries for source ({code}): {message}",
+        code = err.code,
+        message = err.message
+    );
+    match err.code {
+        "no_video_stream" | "probe_timeout" | "ffprobe_parse_failed" | "upstream_unreachable" => {
+            Err(ApiError::unprocessable(
+                "no_video_stream",
+                NO_VIDEO_STREAM_MESSAGE,
+            ))
+        }
+        _ => Err(err),
+    }
 }
 
 async fn run_ffprobe_once(
@@ -510,8 +605,11 @@ async fn run_ffprobe_once(
     headers: &HashMap<String, String>,
     analyzeduration: &str,
     probesize: &str,
+    allow_insecure_tls: bool,
 ) -> Result<FfprobeOutput, ApiError> {
+    let ca_bundle = crate::ffmpeg::discover_ca_bundle();
     let mut cmd = Command::new(ffprobe);
+    crate::ffmpeg::apply_tls_env(&mut cmd, ca_bundle.as_deref());
     cmd.args([
         "-v",
         "error",
@@ -529,6 +627,11 @@ async fn run_ffprobe_once(
         if let Some(hdr_str) = format_ffmpeg_headers(headers) {
             cmd.args(["-headers", &hdr_str]);
         }
+        cmd.args(crate::ffmpeg::build_tls_args(
+            url,
+            ca_bundle.as_deref(),
+            allow_insecure_tls,
+        ));
         let rw_timeout = if crate::debrid::is_torrserver_stream_url(url) {
             "45000000"
         } else {
@@ -574,7 +677,23 @@ async fn run_ffprobe_once(
         })?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let raw_stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = crate::ffmpeg::sanitize_presigned_urls(&raw_stderr);
+        if crate::ffmpeg::is_tls_verify_error(&raw_stderr) {
+            let ca_desc = ca_bundle
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none".to_string());
+            eprintln!(
+                "[probe] TLS verify failed (code=tls_verify_failed, ca_bundle={ca_desc}, allow_insecure={allow_insecure_tls}): {stderr}"
+            );
+            return Err(ApiError::bad_gateway(
+                "tls_verify_failed",
+                format!(
+                    "TLS certificate verification failed (CA bundle: {ca_desc}): {stderr}"
+                ),
+            ));
+        }
         let detail = if stderr.is_empty() {
             format!("ffprobe exited with status {}", output.status)
         } else {
@@ -611,7 +730,9 @@ fn build_report(
             "video" if video.is_none() => {
                 // Skip attached album art / cover images.
                 let codec = s.codec_name.clone().unwrap_or_else(|| "unknown".to_string());
-                if matches!(codec.as_str(), "mjpeg" | "png" | "bmp" | "webp") {
+                if s.disposition.as_ref().is_some_and(|d| d.attached_pic == 1)
+                    || is_cover_art_codec(&codec)
+                {
                     continue;
                 }
                 let dv = extract_dolby_vision(&s);
@@ -747,33 +868,10 @@ fn build_report(
     }
 
     let video = video.ok_or_else(|| {
-        ApiError::unprocessable(
-            "no_video_stream",
-            "No playable video stream was found in the source file.",
-        )
+        ApiError::unprocessable("no_video_stream", NO_VIDEO_STREAM_MESSAGE)
     })?;
 
-    let chapters: Vec<ChapterInfo> = parsed
-        .chapters
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            let start = c.start_time.as_deref()?.parse::<f64>().ok()?;
-            let end = c
-                .end_time
-                .as_deref()
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(start);
-            let title = get_tag(&c.tags, "title")
-                .unwrap_or_else(|| format!("Chapter {}", i + 1));
-            Some(ChapterInfo {
-                id: c.id,
-                title,
-                start_seconds: start.max(0.0),
-                end_seconds: end.max(start),
-            })
-        })
-        .collect();
+    let chapters = parse_chapters(parsed.chapters);
 
     let format = parsed.format;
     Ok(ProbeReport {
@@ -798,6 +896,44 @@ fn build_report(
         chapters,
         warnings,
     })
+}
+
+fn parse_chapters(raw: Vec<FfprobeChapter>) -> Vec<ChapterInfo> {
+    raw.into_iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let start = c
+                .start_time
+                .as_deref()?
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())?;
+            let clamped_start = start.max(0.0);
+            let end = c
+                .end_time
+                .as_deref()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(clamped_start);
+            let title = get_tag(&c.tags, "title")
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| format!("Chapter {}", i + 1));
+            Some(ChapterInfo {
+                id: c.id,
+                title,
+                start_seconds: clamped_start,
+                end_seconds: end.max(clamped_start),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn parse_chapters_from_json(json: &str) -> Result<Vec<ChapterInfo>, serde_json::Error> {
+    let parsed: FfprobeOutput = serde_json::from_str(json)?;
+    Ok(parse_chapters(parsed.chapters))
 }
 
 fn extract_dolby_vision(stream: &FfprobeStream) -> Option<DolbyVisionInfo> {

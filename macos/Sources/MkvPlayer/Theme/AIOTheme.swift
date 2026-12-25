@@ -107,13 +107,18 @@ struct AIOControlGlassModifier: ViewModifier {
     var cornerRadius: CGFloat = AIOTheme.radiusMD
 
     func body(content: Content) -> some View {
-        content
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .background(AIOTheme.sidebar.opacity(0.72), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(AIOTheme.borderStrong, lineWidth: 1)
-            )
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if #available(macOS 26.0, *) {
+            content
+                .background(Color.black.opacity(0.32), in: shape)
+                .glassEffect(.clear.interactive(), in: shape)
+                .overlay(shape.stroke(AIOTheme.borderStrong, lineWidth: 1))
+        } else {
+            content
+                .background(.ultraThinMaterial, in: shape)
+                .background(AIOTheme.sidebar.opacity(0.72), in: shape)
+                .overlay(shape.stroke(AIOTheme.borderStrong, lineWidth: 1))
+        }
     }
 }
 

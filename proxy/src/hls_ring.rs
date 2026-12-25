@@ -69,6 +69,38 @@ impl Default for RingConfig {
 pub const RAM_PACING_FILL_PERCENT: usize = 92;
 /// Generous segment safety cap so low-bitrate streams can fill the user's RAM budget.
 pub const MAX_RING_SEGMENTS: usize = 600;
+/// Safe minimum footprint for dynamically sized rings (bytes).
+pub const MIN_DYNAMIC_RING_BYTES: usize = 64 * 1024 * 1024;
+/// Target buffered seconds used to scale the active ring budget from probed bitrate.
+pub const DYNAMIC_RING_TARGET_SECONDS: f64 = 90.0;
+
+/// Scales the active RAM ring budget from the probed stream bitrate (bytes/sec),
+/// strictly clamped between [`MIN_DYNAMIC_RING_BYTES`] and the user's configured
+/// RAM buffer cap. Unknown/invalid bitrate falls back to the configured cap.
+pub fn compute_dynamic_ring_target_bytes(
+    bitrate_bytes_per_sec: Option<f64>,
+    configured_cap_bytes: usize,
+) -> usize {
+    let cap = configured_cap_bytes;
+    if cap == 0 {
+        return 0;
+    }
+    let floor = MIN_DYNAMIC_RING_BYTES.min(cap);
+    let Some(bps) = bitrate_bytes_per_sec else {
+        return cap;
+    };
+    if !bps.is_finite() || bps <= 0.0 {
+        return cap;
+    }
+    let desired = bps * DYNAMIC_RING_TARGET_SECONDS;
+    if !desired.is_finite() || desired <= floor as f64 {
+        return floor;
+    }
+    if desired >= cap as f64 {
+        return cap;
+    }
+    desired as usize
+}
 /// Minimum completed segments kept behind the playhead for instant rewind and
 /// to cover AVPlayer prefetching slightly out of order.
 pub const MIN_REWIND_SEGMENTS: usize = 2;
@@ -106,6 +138,9 @@ pub struct RingStats {
     pub highest_committed_seg: Option<u64>,
     pub pacing_pauses: u64,
     pub evicted_segments: u64,
+    pub full_waits: u64,
+    pub empty_waits: u64,
+    pub overflow_evictions: u64,
     pub committed_segments: u64,
     pub endlist_received: bool,
 }
@@ -124,13 +159,19 @@ struct RingInner {
     pacing_pauses: u64,
     pacing_waiters: usize,
     evicted_segments: u64,
+    full_waits: u64,
+    empty_waits: u64,
+    overflow_evictions: u64,
     committed_segments: u64,
+    stream_bitrate_bps: Option<f64>,
+    target_max_bytes: usize,
     logged_first_init: bool,
     memory_pressure: bool,
 }
 
 impl RingInner {
     fn new(config: RingConfig) -> Self {
+        let target_max_bytes = compute_dynamic_ring_target_bytes(None, config.max_bytes);
         Self {
             config,
             inits: HashMap::new(),
@@ -143,7 +184,12 @@ impl RingInner {
             pacing_pauses: 0,
             pacing_waiters: 0,
             evicted_segments: 0,
+            full_waits: 0,
+            empty_waits: 0,
+            overflow_evictions: 0,
             committed_segments: 0,
+            stream_bitrate_bps: None,
+            target_max_bytes,
             logged_first_init: false,
             memory_pressure: false,
         }
@@ -189,10 +235,28 @@ impl HlsRingBuffer {
         self.inner.read().await.config.clone()
     }
 
+    /// Updates the probed stream bitrate (bytes/sec) and recomputes the clamped
+    /// dynamic RAM ring target. Never exceeds `config.max_bytes`.
+    pub async fn set_stream_bitrate(&self, bitrate_bytes_per_sec: Option<f64>) {
+        let mut inner = self.inner.write().await;
+        inner.stream_bitrate_bps = bitrate_bytes_per_sec;
+        inner.target_max_bytes = compute_dynamic_ring_target_bytes(
+            inner.stream_bitrate_bps,
+            inner.config.max_bytes,
+        );
+        self.evict_locked(&mut inner);
+        drop(inner);
+        self.notify.notify_waiters();
+    }
+
     /// Live hot-reload: replaces the RAM budget / rewind percentage and immediately
     /// evicts excess segments, then wakes any paused `ffmpeg` PUT waiter.
     pub async fn update_config(&self, new_config: RingConfig) {
         let mut inner = self.inner.write().await;
+        inner.target_max_bytes = compute_dynamic_ring_target_bytes(
+            inner.stream_bitrate_bps,
+            new_config.max_bytes,
+        );
         inner.config = new_config;
         self.evict_locked(&mut inner);
         drop(inner);
@@ -228,7 +292,7 @@ impl HlsRingBuffer {
             buffered_segments: inner.segments.len(),
             init_bytes: inner.inits.values().map(|b| b.len()).sum(),
             total_bytes: inner.total_bytes,
-            buffer_limit_bytes: inner.config.max_bytes,
+            buffer_limit_bytes: inner.target_max_bytes,
             ram_buffered_seconds: buffered_seconds,
             startup_target_seconds: STARTUP_TARGET_BUFFER_SECONDS,
             preload_percent: compute_startup_preload_percent(
@@ -242,6 +306,9 @@ impl HlsRingBuffer {
             highest_committed_seg: inner.segments.values().map(|(idx, _)| *idx).max(),
             pacing_pauses: inner.pacing_pauses,
             evicted_segments: inner.evicted_segments,
+            full_waits: inner.full_waits,
+            empty_waits: inner.empty_waits,
+            overflow_evictions: inner.overflow_evictions,
             committed_segments: inner.committed_segments,
             endlist_received: inner.endlist_received,
         }
@@ -269,7 +336,7 @@ impl HlsRingBuffer {
             let should_wait = {
                 let inner = self.inner.read().await;
                 let threshold =
-                    inner.config.max_bytes.saturating_mul(RAM_PACING_FILL_PERCENT) / 100;
+                    inner.target_max_bytes.saturating_mul(RAM_PACING_FILL_PERCENT) / 100;
                 let ahead_of_player = seg_idx > inner.highest_requested_seg;
                 // Never pause ahead buffering until a minimum forward cushion is
                 // already in RAM, so a brief memory-pressure/threshold hit cannot
@@ -297,6 +364,7 @@ impl HlsRingBuffer {
                 let mut inner = self.inner.write().await;
                 inner.pacing_waiters += 1;
                 inner.pacing_pauses += 1;
+                inner.full_waits += 1;
             }
             tokio::select! {
                 _ = notified => {}
@@ -412,7 +480,8 @@ impl HlsRingBuffer {
         // one was evicted from the rewind window: waiting cannot bring it back.
         let family = segment_family(filename);
         {
-            let inner = self.inner.read().await;
+            let mut inner = self.inner.write().await;
+            inner.empty_waits += 1;
             let newest_same_family = inner
                 .segments
                 .iter()
@@ -529,7 +598,7 @@ impl HlsRingBuffer {
     /// approaching the budget. During memory pressure only the minimum safe window
     /// (the active segment plus one behind it) is kept.
     fn evict_locked(&self, inner: &mut RingInner) {
-        let max_bytes = inner.config.max_bytes;
+        let max_bytes = inner.target_max_bytes;
         let threshold = max_bytes.saturating_mul(RAM_PACING_FILL_PERCENT) / 100;
         let active_idx = inner.highest_requested_seg;
 
@@ -577,6 +646,9 @@ impl HlsRingBuffer {
                 if let Some((_, b)) = inner.segments.remove(&key) {
                     inner.total_bytes = inner.total_bytes.saturating_sub(b.len());
                     inner.evicted_segments += 1;
+                    if inner.memory_pressure || approaching_limit {
+                        inner.overflow_evictions += 1;
+                    }
                 }
             }
         }
@@ -607,6 +679,7 @@ impl HlsRingBuffer {
             if let Some((_, b)) = inner.segments.remove(&k) {
                 inner.total_bytes = inner.total_bytes.saturating_sub(b.len());
                 inner.evicted_segments += 1;
+                inner.overflow_evictions += 1;
             } else {
                 break;
             }

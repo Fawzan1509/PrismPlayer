@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,10 +9,16 @@ use serde::Serialize;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::error::ApiError;
-use crate::ffmpeg::{extract_subtitle_vtt, spawn_remux, RemuxConfig, RemuxOutput, RemuxProcess, ToolPaths};
+use crate::ffmpeg::{
+    extract_subtitle_vtt, is_https_url, sanitize_presigned_urls, spawn_remux_with_tls,
+    RemuxConfig, RemuxOutput, RemuxProcess, ToolPaths,
+};
 use crate::hls_proxy::encode_query;
 use crate::hls_ring::{HlsRingBuffer, RingConfig, RingStats};
-use crate::probe::{classify_playback_mode, probe_url, PlaybackMode, ProbeCache, ProbeReport};
+use crate::probe::{
+    classify_playback_mode, probe_url_with_tls, PlaybackMode, ProbeCache, ProbeReport,
+    NO_VIDEO_STREAM_MESSAGE,
+};
 use crate::store::AudioFallbackMode;
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -59,6 +65,8 @@ struct SessionInner {
     rings: HashMap<u64, Arc<HlsRingBuffer>>,
     ffmpeg_command: String,
     sub_locks: HashMap<usize, Arc<Mutex<()>>>,
+    /// In-memory converted WebVTT subtitles (zero disk temp files, dropped on session close).
+    ram_subtitles: HashMap<String, Bytes>,
 }
 
 impl SessionInner {
@@ -77,6 +85,7 @@ pub struct SessionManager {
     base_url: Arc<Mutex<String>>,
     ingest_base_url: Arc<Mutex<String>>,
     ring_config: Arc<RwLock<RingConfig>>,
+    allow_insecure_tls_fallback: Arc<AtomicBool>,
 }
 
 impl SessionManager {
@@ -97,7 +106,63 @@ impl SessionManager {
             base_url: Arc::new(Mutex::new(base_url.clone())),
             ingest_base_url: Arc::new(Mutex::new(base_url)),
             ring_config: Arc::new(RwLock::new(RingConfig::default())),
+            allow_insecure_tls_fallback: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn set_allow_insecure_tls_fallback(&self, enabled: bool) {
+        self.allow_insecure_tls_fallback
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn allow_insecure_tls_fallback(&self) -> bool {
+        self.allow_insecure_tls_fallback.load(Ordering::Relaxed)
+    }
+
+    /// Probes a URL with strict TLS by default. If `ffprobe`'s OpenSSL trust store fails
+    /// with `tls_verify_failed` on an `https://` URL, automatically retries via the local
+    /// `/proxy/stream` endpoint (backed by `reqwest`/rustls native/webpki roots).
+    pub async fn probe_with_tls_fallback(
+        &self,
+        raw_url: &str,
+        headers: &HashMap<String, String>,
+    ) -> Result<ProbeReport, ApiError> {
+        let allow_insecure = self.allow_insecure_tls_fallback();
+        match probe_url_with_tls(&self.tools, raw_url, headers, allow_insecure).await {
+            Ok(report) => Ok(report),
+            Err(err) if err.code == "tls_verify_failed" && is_https_url(raw_url) => {
+                let safe_url = sanitize_presigned_urls(raw_url);
+                eprintln!(
+                    "[probe] OpenSSL TLS verify failed for {safe_url}; retrying via reqwest/rustls loopback proxy"
+                );
+                let base_url = self.base_url.lock().await.clone();
+                let mut proxy_probe_url =
+                    format!("{base_url}/proxy/stream?url={}", encode_query(raw_url));
+                if !headers.is_empty() {
+                    if let Ok(hdr_json) = serde_json::to_string(headers) {
+                        proxy_probe_url.push_str("&headers=");
+                        proxy_probe_url.push_str(&encode_query(&hdr_json));
+                    }
+                }
+                let mut report = probe_url_with_tls(
+                    &self.tools,
+                    &proxy_probe_url,
+                    &HashMap::new(),
+                    false,
+                )
+                .await
+                .inspect_err(|fb_err| {
+                    eprintln!(
+                        "[probe] rustls proxy fallback also failed for {safe_url} (code={}): {}",
+                        fb_err.code,
+                        sanitize_presigned_urls(&fb_err.message)
+                    );
+                })?;
+                report.url = raw_url.to_string();
+                Ok(report)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     #[allow(dead_code)]
@@ -180,6 +245,7 @@ impl SessionManager {
             rings,
             ffmpeg_command: String::new(),
             sub_locks: HashMap::new(),
+            ram_subtitles: HashMap::new(),
         }));
         self.sessions
             .lock()
@@ -266,6 +332,9 @@ impl SessionManager {
                 avplayer_segment_index: st.highest_requested_seg,
                 ffmpeg_latest_segment_index: st.highest_committed_seg,
                 memory_pressure: st.memory_pressure,
+                full_waits: st.full_waits,
+                empty_waits: st.empty_waits,
+                overflow_evictions: st.overflow_evictions,
             })
         } else {
             None
@@ -346,7 +415,7 @@ impl SessionManager {
         let probe = match self.probe_cache.get(raw_url).await {
             Some(cached) => cached,
             None => {
-                let fresh = probe_url(&self.tools, raw_url, &headers).await?;
+                let fresh = self.probe_with_tls_fallback(raw_url, &headers).await?;
                 self.probe_cache.put(raw_url, &fresh).await;
                 fresh
             }
@@ -363,7 +432,7 @@ impl SessionManager {
         let clamped_offset_ms = audio_offset_ms.clamp(-500, 500);
 
         let video = probe.video.as_ref().ok_or_else(|| {
-            ApiError::unprocessable("no_video_stream", "No playable video stream found.")
+            ApiError::unprocessable("no_video_stream", NO_VIDEO_STREAM_MESSAGE)
         })?;
         let audio = selected_audio_stream_index
             .and_then(|idx| probe.audio_streams.iter().find(|a| a.stream_index == idx));
@@ -403,6 +472,7 @@ impl SessionManager {
                 rings: HashMap::new(),
                 ffmpeg_command: "direct_play_bypass (ffmpeg skipped)".to_string(),
                 sub_locks: HashMap::new(),
+                ram_subtitles: HashMap::new(),
             }));
             self.sessions.lock().await.insert(session_id.clone(), inner);
 
@@ -430,6 +500,8 @@ impl SessionManager {
         self.tools.require_ffmpeg()?;
 
         let ring = HlsRingBuffer::new(self.ring_config.read().await.clone());
+        ring.set_stream_bitrate(crate::diagnostics::estimate_required_bps(&probe))
+            .await;
         let ingest_base = self.ingest_base_url.lock().await.clone();
         let put_base = format!(
             "{ingest_base}/internal/hls/{session_id}/g/{gen}/{}",
@@ -461,6 +533,7 @@ impl SessionManager {
             rings,
             ffmpeg_command: String::new(),
             sub_locks: HashMap::new(),
+            ram_subtitles: HashMap::new(),
         }));
 
         // Register BEFORE spawning ffmpeg so incoming HTTP PUT requests resolve immediately.
@@ -469,7 +542,7 @@ impl SessionManager {
             .await
             .insert(session_id.clone(), inner.clone());
 
-        let mut proc = match spawn_remux(
+        let mut proc = match spawn_remux_with_tls(
             &self.tools,
             RemuxConfig {
                 url: &input_url,
@@ -484,6 +557,7 @@ impl SessionManager {
                 dovi_rpu_available: self.tools.dovi_rpu_available,
                 audio_offset_ms: clamped_offset_ms,
             },
+            self.allow_insecure_tls_fallback(),
         ) {
             Ok(p) => p,
             Err(err) => {
@@ -688,7 +762,7 @@ impl SessionManager {
             }
 
             let video = guard.probe.video.as_ref().ok_or_else(|| {
-                ApiError::unprocessable("no_video_stream", "No playable video stream found.")
+                ApiError::unprocessable("no_video_stream", NO_VIDEO_STREAM_MESSAGE)
             })?;
             let audio = new_audio_idx
                 .and_then(|idx| guard.probe.audio_streams.iter().find(|a| a.stream_index == idx));
@@ -764,9 +838,12 @@ impl SessionManager {
             )
         };
         drop(old_ring);
+        new_ring
+            .set_stream_bitrate(crate::diagnostics::estimate_required_bps(&probe))
+            .await;
 
         let video = probe.video.as_ref().ok_or_else(|| {
-            ApiError::unprocessable("no_video_stream", "No playable video stream found.")
+            ApiError::unprocessable("no_video_stream", NO_VIDEO_STREAM_MESSAGE)
         })?;
         let audio = new_audio_idx
             .and_then(|idx| probe.audio_streams.iter().find(|a| a.stream_index == idx));
@@ -778,7 +855,7 @@ impl SessionManager {
         );
         let next_input_url = remux_input_url(&base_url, &url, session_id, next_gen, new_ring.token());
         let _ = self.install_upstream_meter(session_id).await;
-        let mut new_proc = spawn_remux(
+        let mut new_proc = spawn_remux_with_tls(
             &self.tools,
             RemuxConfig {
                 url: &next_input_url,
@@ -793,6 +870,7 @@ impl SessionManager {
                 dovi_rpu_available: self.tools.dovi_rpu_available,
                 audio_offset_ms: new_audio_offset_ms,
             },
+            self.allow_insecure_tls_fallback(),
         )?;
 
         let startup_timeout = if crate::debrid::is_torrserver_stream_url(&url) {
@@ -917,14 +995,56 @@ impl SessionManager {
             ));
         }
         let arc = self.find_session(session_id).await?;
-        let (ring, still_active_gen) = {
+        let (ring, still_active_gen, url, bit_rate, resolution) = {
             let guard = arc.lock().await;
             let gen = generation.unwrap_or(guard.generation);
-            (guard.rings.get(&gen).cloned(), gen == guard.generation)
+            let res = guard.probe.video.as_ref().map(|v| (v.width, v.height));
+            (
+                guard.rings.get(&gen).cloned(),
+                gen == guard.generation,
+                guard.url.clone(),
+                guard.probe.bit_rate.unwrap_or(8_000_000),
+                res,
+            )
         };
         let ring = ring.ok_or_else(|| {
             ApiError::not_found("ring_not_found", "HLS ring buffer is not available.")
         })?;
+
+        if filename == "trick.m3u8" || filename == "iframes.m3u8" {
+            let is_p2p = crate::debrid::is_torrserver_stream_url(&url);
+            if !crate::hls_playlist::should_emit_iframe_playlist(&url, is_p2p, false) {
+                return Err(ApiError::not_found(
+                    "trick_play_disabled",
+                    "I-frame trick play is skipped for single-connection or P2P origins.",
+                ));
+            }
+            if filename == "trick.m3u8" {
+                let master = crate::hls_playlist::synthesize_trick_play_master(
+                    "playlist.m3u8",
+                    "iframes.m3u8",
+                    bit_rate,
+                    resolution,
+                    true,
+                )
+                .ok_or_else(|| {
+                    ApiError::not_found("trick_play_disabled", "I-frame trick play unavailable.")
+                })?;
+                return Ok(Bytes::from(master));
+            }
+            let pl = ring.get_file_wait("playlist.m3u8", wait).await.ok_or_else(|| {
+                ApiError::not_found("playlist_not_ready", "Media playlist is not ready yet.")
+            })?;
+            let iframe_pl =
+                crate::hls_playlist::build_iframe_media_playlist(&String::from_utf8_lossy(&pl))
+                    .ok_or_else(|| {
+                        ApiError::not_found(
+                            "iframe_playlist_unavailable",
+                            "No segments committed yet for I-frame playlist.",
+                        )
+                    })?;
+            return Ok(Bytes::from(iframe_pl));
+        }
 
         ring.get_file_wait(filename, wait).await.ok_or_else(|| {
             if still_active_gen && !ring.is_cancelled() && filename.ends_with(".m4s") {
@@ -940,6 +1060,37 @@ impl SessionManager {
                     format!("HLS asset '{filename}' is not available in memory yet."),
                 )
             }
+        })
+    }
+
+    /// Stores a converted WebVTT subtitle strictly in RAM inside the active session.
+    pub async fn store_ram_subtitle(
+        &self,
+        session_id: &str,
+        sub_id: &str,
+        bytes: Bytes,
+    ) -> Result<(), ApiError> {
+        let arc = self.find_session(session_id).await?;
+        let mut guard = arc.lock().await;
+        // Bound RAM subtitles per session to prevent unbounded growth on repeated drops.
+        if guard.ram_subtitles.len() >= 12 {
+            if let Some(oldest) = guard.ram_subtitles.keys().next().cloned() {
+                guard.ram_subtitles.remove(&oldest);
+            }
+        }
+        guard.ram_subtitles.insert(sub_id.to_string(), bytes);
+        Ok(())
+    }
+
+    pub async fn get_ram_subtitle(
+        &self,
+        session_id: &str,
+        sub_id: &str,
+    ) -> Result<Bytes, ApiError> {
+        let arc = self.find_session(session_id).await?;
+        let guard = arc.lock().await;
+        guard.ram_subtitles.get(sub_id).cloned().ok_or_else(|| {
+            ApiError::not_found("ram_subtitle_not_found", "In-memory subtitle not found.")
         })
     }
 
@@ -1258,7 +1409,7 @@ pub async fn wait_for_initial_hls_ring(
                         return Ok(());
                     }
                     let committed = ring.committed_filenames().await;
-                    let tail = proc.read_stderr_tail(600);
+                    let tail = sanitize_presigned_urls(&proc.read_stderr_tail(600));
                     let reason = if tail.is_empty() {
                         format!("ffmpeg exited cleanly ({status}) before emitting initial fMP4 HLS segments (committed={committed:?}).")
                     } else {
@@ -1269,7 +1420,7 @@ pub async fn wait_for_initial_hls_ring(
                 }
                 // Let the async stderr collector drain any final lines written just before exit.
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                let tail = proc.read_stderr_tail(600);
+                let tail = sanitize_presigned_urls(&proc.read_stderr_tail(600));
                 let reason = if tail.is_empty() {
                     format!("ffmpeg exited with {status}")
                 } else {
@@ -1283,7 +1434,7 @@ pub async fn wait_for_initial_hls_ring(
             Err(ApiError::bad_gateway("ffmpeg_failed", reason))
         }
         _ = tokio::time::sleep_until(deadline) => {
-            let tail = proc.read_stderr_tail(600);
+            let tail = sanitize_presigned_urls(&proc.read_stderr_tail(600));
             let reason = if tail.is_empty() {
                 "Timed out waiting for ffmpeg to emit the first fMP4 HLS segments into memory.".to_string()
             } else {

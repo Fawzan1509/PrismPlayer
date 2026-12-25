@@ -11,9 +11,13 @@ final class MemoryPressureGuard {
     private var source: DispatchSourceMemoryPressure?
     private var clearTask: Task<Void, Never>?
     private var pressureActive = false
+    private var criticalActive = false
     private var lastEventAt = Date.distantPast
     private let clearCooldown: TimeInterval = 15
     private let pollIntervalNs: UInt64 = 3_000_000_000
+
+    /// Called on the main queue only when the critical-pressure state changes.
+    var onCriticalChange: ((Bool) -> Void)?
 
     init(proxy: ProxyClient) {
         self.proxy = proxy
@@ -46,10 +50,15 @@ final class MemoryPressureGuard {
         }
         source = nil
         let wasActive = pressureActive
+        let wasCritical = criticalActive
         pressureActive = false
+        criticalActive = false
         stateLock.unlock()
         if wasActive {
             Task { [proxy] in await proxy.notifyMemoryPressure(active: false) }
+        }
+        if wasCritical {
+            emitCritical(false)
         }
     }
 
@@ -57,12 +66,17 @@ final class MemoryPressureGuard {
         stateLock.lock()
         lastEventAt = Date()
         let newlyActive = !pressureActive
+        let criticalChanged = criticalActive != critical
         pressureActive = true
+        criticalActive = critical
         clearTask?.cancel()
         stateLock.unlock()
 
         if newlyActive || critical {
             Task { [proxy] in await proxy.notifyMemoryPressure(active: true) }
+        }
+        if criticalChanged {
+            emitCritical(critical)
         }
 
         let task = Task { [weak self] in
@@ -71,8 +85,12 @@ final class MemoryPressureGuard {
                 try? await Task.sleep(nanoseconds: self.pollIntervalNs)
                 if Task.isCancelled { return }
                 if !self.isPressureActive() { return }
-                if self.takeClearDecision(now: Date()) {
+                let decision = self.takeClearDecision(now: Date())
+                if decision.cleared {
                     await self.proxy.notifyMemoryPressure(active: false)
+                    if decision.criticalCleared {
+                        self.emitCritical(false)
+                    }
                     return
                 }
             }
@@ -88,15 +106,24 @@ final class MemoryPressureGuard {
         return pressureActive
     }
 
-    private func takeClearDecision(now: Date) -> Bool {
+    private func takeClearDecision(now: Date) -> (cleared: Bool, criticalCleared: Bool) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard pressureActive else { return false }
+        guard pressureActive else { return (false, false) }
         if now.timeIntervalSince(lastEventAt) >= clearCooldown {
             pressureActive = false
-            return true
+            let criticalCleared = criticalActive
+            criticalActive = false
+            return (true, criticalCleared)
         }
-        return false
+        return (false, false)
+    }
+
+    private func emitCritical(_ critical: Bool) {
+        let callback = onCriticalChange
+        DispatchQueue.main.async {
+            callback?(critical)
+        }
     }
 
     deinit {

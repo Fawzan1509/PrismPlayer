@@ -1378,6 +1378,86 @@ fn test_torrserver_settings_merge_preserves_unknown_keys() {
 }
 
 #[test]
+fn test_torrserver_settings_payload_preserves_use_disk_false_and_ramp_limits() {
+    use crate::debrid::{
+        merge_torrserver_settings, TorrServerTuning, TORRSERVER_DEFAULT_CACHE_MB,
+        TORRSERVER_DEFAULT_CONNECTIONS_LIMIT, TORRSERVER_DEFAULT_PRELOAD_CACHE,
+        TORRSERVER_READER_READAHEAD,
+    };
+
+    let existing = serde_json::json!({
+        "UseDisk": true,
+        "ReaderReadAHead": 30,
+        "PreloadCache": 5,
+        "CacheSize": 67_108_864,
+        "ConnectionsLimit": 25,
+        "DisableDHT": true,
+        "DisablePEX": true,
+        "DisableUPNP": true,
+        "DisableTCP": true,
+        "DisableUTP": true,
+        "ForceEncrypt": true
+    });
+    let tuning = TorrServerTuning::default();
+    let merged = merge_torrserver_settings(&existing, &tuning);
+
+    assert_eq!(merged["UseDisk"], false, "RAM-only playback must always stay enabled");
+    assert_eq!(merged["ReaderReadAHead"], TORRSERVER_READER_READAHEAD);
+    assert_eq!(
+        merged["CacheSize"],
+        TORRSERVER_DEFAULT_CACHE_MB * 1024 * 1024,
+        "default RAM cache should be the bounded 512 MB Apple Silicon budget"
+    );
+    assert_eq!(merged["PreloadCache"], TORRSERVER_DEFAULT_PRELOAD_CACHE);
+    assert_eq!(merged["ConnectionsLimit"], TORRSERVER_DEFAULT_CONNECTIONS_LIMIT);
+    assert!(merged["ConnectionsLimit"].as_u64().unwrap() >= 60);
+    assert_eq!(merged["DisableDHT"], false);
+    assert_eq!(merged["DisablePEX"], false);
+    assert_eq!(merged["DisableUPNP"], false);
+    assert_eq!(merged["DisableTCP"], false);
+    assert_eq!(merged["DisableUTP"], false);
+    assert_eq!(merged["ForceEncrypt"], false);
+    assert_eq!(merged["DownloadRateLimit"], 0);
+
+    // Settings-derived tuning clamps unsafe values and keeps the new RAM/preload defaults.
+    let settings = crate::store::AppSettings {
+        torrserver_cache_mb: 9999,
+        torrserver_preload_cache: 25,
+        torrserver_connections_limit: 10,
+        ..Default::default()
+    };
+    let derived = TorrServerTuning::from(&settings);
+    assert_eq!(derived.cache_size_bytes, TORRSERVER_DEFAULT_CACHE_MB * 1024 * 1024);
+    assert_eq!(derived.preload_cache, 25);
+    assert_eq!(derived.connections_limit, 40);
+    assert!(!derived.force_encrypt);
+}
+
+#[test]
+fn test_magnet_enrichment_adds_fallback_trackers_when_sparse() {
+    use crate::debrid::{build_torrserver_preload_url, enrich_magnet_with_fallback_trackers};
+
+    let sparse = "magnet:?xt=urn:btih:ABCDEF1234567890ABCDEF1234567890&dn=Test";
+    let enriched = enrich_magnet_with_fallback_trackers(sparse);
+    assert!(enriched.contains("tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"));
+    assert!(enriched.contains("tracker.tamersunion.org"));
+    assert_eq!(enriched.matches("tracker.opentrackr.org").count(), 1);
+
+    let with_three = "magnet:?xt=urn:btih:ABCDEF1234567890ABCDEF1234567890&tr=udp%3A%2F%2Fa%3A1&tr=udp%3A%2F%2Fb%3A1&tr=udp%3A%2F%2Fc%3A1";
+    assert_eq!(enrich_magnet_with_fallback_trackers(with_three), with_three);
+
+    let preload = build_torrserver_preload_url(
+        "http://127.0.0.1:8090/stream?link=magnet%3A%3Fxt%3Durn%3Abtih%3Aabc&index=2&play",
+    )
+    .expect("TorrServer /stream URL must produce a preload URL");
+    assert_eq!(
+        preload,
+        "http://127.0.0.1:8090/stream?link=magnet%3A%3Fxt%3Durn%3Abtih%3Aabc&index=2&preload"
+    );
+    assert!(build_torrserver_preload_url("https://cdn.example/movie.mkv").is_none());
+}
+
+#[test]
 fn test_magnet_tracker_enrichment_dedup_and_encoding() {
     use crate::debrid::{build_magnet_from_hash_with_sources, extract_info_hash_from_magnet};
 
@@ -2583,6 +2663,7 @@ async fn test_live_ffmpeg_http_put_ring_buffer_remux() {
         downloads,
         torrserver: crate::debrid::TorrServerManager::default(),
         imdb_tmdb_cache: std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        recent_errors: crate::diagnostics::ErrorLogBuffer::new(),
         base_url: base_url.clone(),
     };
 
@@ -3649,6 +3730,7 @@ async fn test_live_ffmpeg_to_axum_single_and_multi_audio_within_5s() {
         downloads,
         torrserver: crate::debrid::TorrServerManager::default(),
         imdb_tmdb_cache: std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        recent_errors: crate::diagnostics::ErrorLogBuffer::new(),
         base_url: base_url.clone(),
     };
 
@@ -4118,6 +4200,140 @@ async fn test_memory_pressure_pauses_ahead_buffering_and_trims_behind() {
         .unwrap();
     assert!(resumed);
     assert!(!ring.stats().await.memory_pressure);
+}
+
+#[tokio::test]
+async fn test_ring_dynamic_buffer_sizing_scales_and_clamps_to_user_cap() {
+    use crate::hls_ring::{
+        compute_dynamic_ring_target_bytes, HlsRingBuffer, RingConfig, DYNAMIC_RING_TARGET_SECONDS,
+        MIN_DYNAMIC_RING_BYTES,
+    };
+
+    let mb = 1024 * 1024;
+    let cap = 1024 * mb;
+    let floor = MIN_DYNAMIC_RING_BYTES.min(cap);
+
+    // ~5 Mbps 720p (625 KB/s) stays at the safe floor.
+    let p720 = compute_dynamic_ring_target_bytes(Some(625_000.0), cap);
+    assert_eq!(p720, floor);
+    // ~12 Mbps 1080p (1.5 MB/s) scales above the floor.
+    let p1080 = compute_dynamic_ring_target_bytes(Some(1_500_000.0), cap);
+    assert!(p1080 > floor, "1080p target {p1080} should exceed floor {floor}");
+    // ~60 Mbps 4K (7.5 MB/s) scales larger than 1080p but never above the cap.
+    let p4k = compute_dynamic_ring_target_bytes(Some(7_500_000.0), cap);
+    assert_eq!(p4k, (7_500_000.0 * DYNAMIC_RING_TARGET_SECONDS) as usize);
+    assert!(p1080 < p4k, "4K target {p4k} should exceed 1080p target {p1080}");
+    assert!(p4k <= cap);
+
+    // Strictly clamped to the user's configured RAM cap.
+    assert_eq!(compute_dynamic_ring_target_bytes(Some(100_000_000.0), 256 * mb), 256 * mb);
+    // Unknown/invalid bitrate falls back to the configured cap.
+    assert_eq!(compute_dynamic_ring_target_bytes(None, 512 * mb), 512 * mb);
+    assert_eq!(compute_dynamic_ring_target_bytes(Some(f64::NAN), 512 * mb), 512 * mb);
+    // A tiny configured cap is never exceeded by the floor.
+    assert_eq!(compute_dynamic_ring_target_bytes(Some(1_000.0), 16 * mb), 16 * mb);
+
+    // Ring integration: active target tracks bitrate and live settings changes.
+    let cfg = RingConfig {
+        max_bytes: 512 * mb,
+        rewind_percent: 15,
+        forward_buffer_sec: 90,
+        prebuffer_while_paused: true,
+    };
+    let ring = HlsRingBuffer::new(cfg.clone());
+    ring.set_stream_bitrate(Some(1_500_000.0)).await;
+    assert_eq!(ring.stats().await.buffer_limit_bytes, p1080);
+    ring.set_stream_bitrate(Some(100_000_000.0)).await;
+    assert_eq!(ring.stats().await.buffer_limit_bytes, 512 * mb);
+    let mut capped_cfg = cfg;
+    capped_cfg.max_bytes = 128 * mb;
+    ring.update_config(capped_cfg).await;
+    assert_eq!(ring.stats().await.buffer_limit_bytes, 128 * mb);
+    assert!(
+        ring.stats().await.buffer_limit_bytes <= 128 * mb,
+        "active target must never exceed the user's configured RAM cap"
+    );
+}
+
+#[tokio::test]
+async fn test_ring_telemetry_counts_full_empty_and_overflow() {
+    use axum::body::Bytes;
+    use crate::hls_ring::{HlsRingBuffer, RingConfig};
+
+    // full_waits: ingest PUT blocks because the ring budget is full.
+    let full = HlsRingBuffer::new(RingConfig {
+        max_bytes: 1000,
+        rewind_percent: 15,
+        forward_buffer_sec: 90,
+        prebuffer_while_paused: true,
+    });
+    assert!(full.commit_file("init.mp4", Bytes::from(vec![0u8; 20])).await);
+    for i in 0..=8u64 {
+        assert!(
+            full.commit_file(&format!("seg_{i:05}.m4s"), Bytes::from(vec![0u8; 100]))
+                .await
+        );
+    }
+    let r_wait = full.clone();
+    let waiter = tokio::spawn(async move { r_wait.wait_for_backpressure("seg_00009.m4s").await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let full_stats = full.stats().await;
+    assert!(full_stats.full_waits >= 1, "expected full_waits >= 1, got {}", full_stats.full_waits);
+    full.clear_and_cancel().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), waiter).await;
+
+    // empty_waits: reader requests a segment that is not in the ring yet.
+    let empty = HlsRingBuffer::new(RingConfig::default());
+    assert!(empty
+        .get_file_wait("seg_00000.m4s", Duration::from_millis(40))
+        .await
+        .is_none());
+    assert!(empty.stats().await.empty_waits >= 1);
+
+    // overflow_evictions: segments dropped under the hard cap or memory pressure.
+    let mb = 1024 * 1024;
+    let capped = HlsRingBuffer::new(RingConfig {
+        max_bytes: 3 * mb,
+        rewind_percent: 15,
+        forward_buffer_sec: 90,
+        prebuffer_while_paused: true,
+    });
+    assert!(capped.commit_file("init.mp4", Bytes::from(vec![1u8; 4096])).await);
+    for i in 0..5u64 {
+        assert!(
+            capped
+                .commit_file(&format!("seg_{i:05}.m4s"), Bytes::from(vec![0u8; mb]))
+                .await
+        );
+    }
+    let capped_stats = capped.stats().await;
+    assert!(capped_stats.evicted_segments >= 1);
+    assert!(
+        capped_stats.overflow_evictions >= 1,
+        "hard-cap drops must count as overflow evictions"
+    );
+
+    let pressure = HlsRingBuffer::new(RingConfig {
+        max_bytes: 512 * mb,
+        rewind_percent: 15,
+        forward_buffer_sec: 90,
+        prebuffer_while_paused: true,
+    });
+    assert!(pressure.commit_file("init.mp4", Bytes::from(vec![1u8; 4096])).await);
+    for i in 0..10u64 {
+        assert!(
+            pressure
+                .commit_file(&format!("seg_{i:05}.m4s"), Bytes::from(vec![0u8; mb]))
+                .await
+        );
+    }
+    assert!(pressure.get_file("seg_00008.m4s").await.is_some());
+    pressure.set_memory_pressure(true).await;
+    let pressure_stats = pressure.stats().await;
+    assert!(
+        pressure_stats.overflow_evictions >= 1,
+        "memory-pressure trimming must count as overflow evictions"
+    );
 }
 
 // =============================================================================
@@ -4702,5 +4918,249 @@ async fn test_hls_ring_startup_preload_percent_stats() {
         .await);
     assert!(ring.commit_file("seg_00001.m4s", Bytes::from(vec![1u8; 16])).await);
     assert_eq!(ring.stats().await.preload_percent, 100.0);
+}
+
+#[test]
+fn test_webvtt_subtitle_extraction_args_and_temp_naming() {
+    use crate::ffmpeg::subtitle_extract_output_args;
+
+    let (tmp, args) = subtitle_extract_output_args(5, &PathBuf::from("/tmp/session/sub_5.vtt"));
+    assert_eq!(tmp, PathBuf::from("/tmp/session/sub_5.part.vtt"));
+    assert!(
+        tmp.to_string_lossy().ends_with(".part.vtt"),
+        "temp file must keep the .vtt extension before the part marker"
+    );
+    assert!(!tmp.to_string_lossy().ends_with(".vtt.tmp"));
+    let format_pos = args
+        .iter()
+        .position(|arg| arg == "-f")
+        .expect("subtitle extraction must pass an explicit muxer format");
+    assert_eq!(args[format_pos + 1], "webvtt");
+    assert!(args.contains(&"0:5".to_string()));
+    assert_eq!(args.last().map(String::as_str), Some("/tmp/session/sub_5.part.vtt"));
+
+    let (srt_tmp, srt_args) = subtitle_extract_output_args(2, &PathBuf::from("/tmp/sub_2.srt"));
+    assert_eq!(srt_tmp, PathBuf::from("/tmp/sub_2.part.srt"));
+    let srt_format = srt_args.iter().position(|arg| arg == "-f").unwrap();
+    assert_eq!(srt_args[srt_format + 1], "srt");
+
+    let (ass_tmp, ass_args) = subtitle_extract_output_args(3, &PathBuf::from("/tmp/sub_3.ass"));
+    assert_eq!(ass_tmp, PathBuf::from("/tmp/sub_3.part.ass"));
+    let ass_format = ass_args.iter().position(|arg| arg == "-f").unwrap();
+    assert_eq!(ass_args[ass_format + 1], "ass");
+}
+
+#[test]
+fn test_tls_ca_bundle_discovery_and_ffmpeg_args() {
+    use crate::ffmpeg::{
+        build_tls_args, discover_ca_bundle_from, is_tls_verify_error, sanitize_presigned_urls,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("prism-tls-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let env_cert = tmp_dir.join("env-cert.pem");
+    let fallback_cert = tmp_dir.join("fallback-cert.pem");
+    let missing_cert = tmp_dir.join("missing.pem");
+    std::fs::write(&env_cert, "dummy").unwrap();
+    std::fs::write(&fallback_cert, "dummy").unwrap();
+
+    // 1. Valid SSL_CERT_FILE env override wins over candidates.
+    assert_eq!(
+        discover_ca_bundle_from(
+            Some(env_cert.to_str().unwrap()),
+            &[missing_cert.as_path(), fallback_cert.as_path()]
+        ),
+        Some(env_cert.clone())
+    );
+    // 2. Non-existent env override falls through to first existing candidate.
+    assert_eq!(
+        discover_ca_bundle_from(
+            Some(missing_cert.to_str().unwrap()),
+            &[missing_cert.as_path(), fallback_cert.as_path()]
+        ),
+        Some(fallback_cert.clone())
+    );
+    // 3. Returns None when nothing exists.
+    assert_eq!(
+        discover_ca_bundle_from(None, &[missing_cert.as_path()]),
+        None
+    );
+
+    // 4. Non-HTTPS URLs never receive TLS flags.
+    assert!(build_tls_args("http://127.0.0.1:8090/stream.mkv", Some(&fallback_cert), false).is_empty());
+    assert!(build_tls_args("/Users/me/movie.mkv", Some(&fallback_cert), true).is_empty());
+
+    // 5. HTTPS defaults to strict `-tls_verify 1` with `-ca_file`.
+    let strict = build_tls_args("https://example.r2.cloudflarestorage.com/movie.mkv?sig=abc", Some(&fallback_cert), false);
+    assert_eq!(
+        strict,
+        vec![
+            "-ca_file".to_string(),
+            fallback_cert.to_string_lossy().into_owned(),
+            "-tls_verify".to_string(),
+            "1".to_string(),
+        ]
+    );
+
+    // 6. Explicit opt-in switches only `-tls_verify` to `0`.
+    let insecure = build_tls_args("https://example.r2.cloudflarestorage.com/movie.mkv", Some(&fallback_cert), true);
+    assert_eq!(
+        insecure,
+        vec![
+            "-ca_file".to_string(),
+            fallback_cert.to_string_lossy().into_owned(),
+            "-tls_verify".to_string(),
+            "0".to_string(),
+        ]
+    );
+
+    // 7. TLS error detection and presigned URL sanitization.
+    assert!(is_tls_verify_error("error:0A000086:SSL routines::certificate verify failed"));
+    assert!(is_tls_verify_error("unable to get local issuer certificate"));
+    assert!(!is_tls_verify_error("HTTP error 404 Not Found"));
+
+    let raw = "Error opening input 'https://acct.r2.cloudflarestorage.com/file.mkv?X-Amz-Signature=deadbeef&X-Amz-Expires=3600': certificate verify failed";
+    let clean = sanitize_presigned_urls(raw);
+    assert!(clean.contains("https://acct.r2.cloudflarestorage.com/file.mkv?[…]"));
+    assert!(!clean.contains("deadbeef"));
+
+    // 8. AppSettings defaults allow_insecure_tls_fallback to false.
+    assert!(!crate::store::AppSettings::default().allow_insecure_tls_fallback);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_ffprobe_chapter_metadata_parsing() {
+    let json = r#"{
+        "streams": [],
+        "chapters": [
+            { "id": 1, "start_time": "0.000000", "end_time": "90.500000", "tags": { "title": "Opening" } },
+            { "id": 2, "start_time": "90.5", "end_time": "60.0", "tags": { "TITLE": "Main" } },
+            { "id": 3, "start_time": "120.0", "end_time": "180.0" },
+            { "id": 4, "start_time": "not-a-number", "end_time": "200.0" },
+            { "id": 5, "start_time": "-5.0", "end_time": "10.0", "tags": { "title": "  " } }
+        ]
+    }"#;
+    let chapters = crate::probe::parse_chapters_from_json(json).expect("valid JSON");
+    assert_eq!(chapters.len(), 4);
+    assert_eq!(chapters[0].title, "Opening");
+    assert_eq!(chapters[0].start_seconds, 0.0);
+    assert_eq!(chapters[0].end_seconds, 90.5);
+    assert_eq!(chapters[1].title, "Main");
+    assert_eq!(chapters[1].end_seconds, 90.5, "inverted end clamps to start");
+    assert_eq!(chapters[2].title, "Chapter 3");
+    assert_eq!(chapters[3].start_seconds, 0.0, "negative start clamps to 0");
+    assert_eq!(chapters[3].title, "Chapter 5", "blank title falls back");
+}
+
+#[tokio::test]
+async fn test_parent_pid_watchdog_detects_exit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_clone = checks.clone();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        crate::wait_for_parent_exit(42424, Duration::from_millis(10), move |_pid| {
+            let n = checks_clone.fetch_add(1, Ordering::Relaxed) + 1;
+            n < 3
+        }),
+    )
+    .await
+    .expect("watchdog must return promptly when parent exits");
+    assert!(checks.load(Ordering::Relaxed) >= 3);
+}
+
+#[test]
+fn test_diagnostics_error_buffer_and_presigned_query_redaction() {
+    let buf = crate::diagnostics::ErrorLogBuffer::new();
+    for i in 0..25 {
+        buf.push(format!(
+            "err {i}: https://acct.r2.cloudflarestorage.com/movie.mkv?Policy=secret{i}&Key-Pair-Id=KID{i}"
+        ));
+    }
+    let snap = buf.snapshot();
+    assert_eq!(snap.len(), 20, "error buffer must remain bounded");
+    assert!(snap[0].contains("err 5:"));
+    assert!(snap[19].contains("err 24:"));
+    for line in &snap {
+        assert!(!line.contains("Policy=secret"));
+        assert!(!line.contains("Key-Pair-Id=KID"));
+        assert!(line.contains("?[…]"));
+    }
+}
+
+#[tokio::test]
+async fn test_hls_ring_zero_copy_bytes_identity() {
+    let ring = crate::hls_ring::HlsRingBuffer::new(crate::hls_ring::RingConfig::default());
+    let payload = axum::body::Bytes::from_static(b"fmp4-init-box-payload-for-zero-copy-check");
+    let orig_ptr = payload.as_ptr();
+    assert!(ring.commit_file("init.mp4", payload).await);
+    let read_a = ring.get_file_wait("init.mp4", Duration::from_millis(50)).await.unwrap();
+    let read_b = ring.get_file_wait("init.mp4", Duration::from_millis(50)).await.unwrap();
+    assert_eq!(read_a.as_ptr(), orig_ptr, "Bytes clone must share allocation without copying");
+    assert_eq!(read_b.as_ptr(), orig_ptr);
+}
+
+#[test]
+fn test_adaptive_segment_duration_planner() {
+    assert_eq!(crate::ffmpeg::adaptive_segment_duration_seconds(0), 2);
+    assert_eq!(crate::ffmpeg::adaptive_segment_duration_seconds(1), 2);
+    assert_eq!(crate::ffmpeg::adaptive_segment_duration_seconds(2), 2);
+    assert_eq!(crate::ffmpeg::adaptive_segment_duration_seconds(3), 6);
+    assert_eq!(crate::ffmpeg::adaptive_segment_duration_seconds(42), 6);
+}
+
+#[test]
+fn test_conditional_iframe_trick_play_emission() {
+    use crate::hls_playlist::{
+        build_iframe_media_playlist, should_emit_iframe_playlist, synthesize_trick_play_master,
+    };
+
+    // Allowed on remote VOD/debrid multi-conn origins
+    assert!(should_emit_iframe_playlist("https://cdn.debrid.example/movie.mkv", false, false));
+    // Strictly skipped on P2P, single-connection, or loopback origins
+    assert!(!should_emit_iframe_playlist("http://127.0.0.1:8090/stream?link=abc", true, false));
+    assert!(!should_emit_iframe_playlist("https://cdn.example/live.mkv", false, true));
+    assert!(!should_emit_iframe_playlist("http://127.0.0.1:8090/local.mkv", false, false));
+
+    let skipped = synthesize_trick_play_master("playlist.m3u8", "iframes.m3u8", 20_000_000, Some((3840, 2160)), false);
+    assert!(skipped.is_none());
+
+    let master = synthesize_trick_play_master("playlist.m3u8", "iframes.m3u8", 20_000_000, Some((3840, 2160)), true).unwrap();
+    assert!(master.contains("#EXT-X-I-FRAME-STREAM-INF:"));
+    assert!(master.contains("RESOLUTION=3840x2160"));
+    assert!(master.contains("URI=\"iframes.m3u8\""));
+
+    let media = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg_00000.m4s\n";
+    let iframe_pl = build_iframe_media_playlist(media).unwrap();
+    assert!(iframe_pl.contains("#EXT-X-I-FRAMES-ONLY"));
+    assert!(iframe_pl.contains("seg_00000.m4s"));
+}
+
+#[test]
+fn test_in_ram_srt_and_ass_to_webvtt_conversion() {
+    use crate::subtitles::convert_to_webvtt_in_ram;
+
+    let srt = "\u{feff}1\r\n00:00:01,500 --> 00:00:04,250\r\nHello world!\r\n\r\n2\r\n00:00:05,000 --> 00:00:07,000\r\nSecond line\r\n";
+    let res_srt = convert_to_webvtt_in_ram("movie.srt", srt).unwrap();
+    assert_eq!(res_srt.format, "srt");
+    assert_eq!(res_srt.cue_count, 2);
+    assert!(res_srt.vtt.starts_with("WEBVTT\n\n"));
+    assert!(res_srt.vtt.contains("00:00:01.500 --> 00:00:04.250"));
+    assert!(res_srt.vtt.contains("Hello world!"));
+
+    let ass = "[Script Info]\nTitle: Test\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:10.50,0:00:13.25,Default,,0,0,0,,{\\i1}First\\NLine{\\i0}\n";
+    let res_ass = convert_to_webvtt_in_ram("ep1.ass", ass).unwrap();
+    assert_eq!(res_ass.format, "ass");
+    assert_eq!(res_ass.cue_count, 1);
+    assert!(res_ass.vtt.contains("00:00:10.500 --> 00:00:13.250"));
+    assert!(res_ass.vtt.contains("First\nLine"));
+    assert!(!res_ass.vtt.contains("{\\i1}"));
+
+    assert!(convert_to_webvtt_in_ram("empty.srt", "   ").is_err());
 }
 

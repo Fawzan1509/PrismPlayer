@@ -62,7 +62,7 @@ struct PlayerOverlayView: View {
                     let baseFont = Font.system(size: vm.subtitleFontSize, weight: subLine.isBold ? .bold : .semibold)
                     Text(subLine.text)
                         .font(subLine.isItalic ? baseFont.italic() : baseFont)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(vm.subtitleTextColor)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
@@ -207,6 +207,40 @@ struct PlayerOverlayView: View {
                 }
             }
 
+            // Subtle dismissible notice only under macOS critical memory pressure.
+            if vm.showMemoryPressureNotice {
+                VStack {
+                    HStack {
+                        HStack(spacing: 7) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(AIOTheme.warning)
+                            Text("Memory pressure — buffer trimmed")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .monospacedDigit()
+                            Button {
+                                vm.dismissMemoryPressureNotice()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.7))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Dismiss")
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(AIOTheme.borderStrong, lineWidth: 1))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 106)
+                    Spacer()
+                }
+            }
+
             // Brief floating HUD toast (volume, speed, audio cycle)
             if let toast = vm.hudToast {
                 VStack {
@@ -234,9 +268,23 @@ struct PlayerOverlayView: View {
                     Spacer()
                     HStack(spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AIOTheme.warning)
-                        Text(error).font(.system(size: 12.5)).foregroundStyle(.white).lineLimit(3)
-                        if vm.nextFailoverCandidate != nil {
-                            Button("Try Next Stream") {
+                        Text(PlayerViewModel.sanitizeErrorDisplay(error))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.white)
+                            .lineLimit(3)
+                        if vm.canRetryCurrentStream {
+                            Button("Retry") {
+                                vm.retryCurrentStream()
+                            }
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.22), in: Capsule())
+                            .buttonStyle(.plain)
+                        }
+                        if vm.canTryNextStream {
+                            Button("Try Next Best Stream") {
                                 vm.triggerManualFailover()
                             }
                             .font(.system(size: 11.5, weight: .semibold))
@@ -260,6 +308,23 @@ struct PlayerOverlayView: View {
             }
         }
         .environment(\.colorScheme, .dark)
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            guard let first = providers.first else { return false }
+            _ = first.loadObject(ofClass: URL.self) { url, _ in
+                guard let url else { return }
+                let ext = url.pathExtension.lowercased()
+                guard ["srt", "vtt", "ass", "ssa"].contains(ext) else { return }
+                Task { @MainActor in
+                    vm.loadDroppedSubtitle(url: url)
+                }
+            }
+            return true
+        }
+        .onAppear { [weak vm] in
+            vm?.hudModel.setDisplayChangeHandler { [weak vm] win in
+                vm?.refreshLiveEDRHeadroom(for: win)
+            }
+        }
         .onDisappear {
             vm.handlePlayerViewDisappear()
         }
@@ -416,6 +481,8 @@ struct PlayerOverlayView: View {
             PlaybackScrubberBar(
                 clock: vm.playbackClock,
                 chapters: vm.chapters,
+                abLoopA: vm.abLoopA,
+                abLoopB: vm.abLoopB,
                 formatTime: vm.formatTime,
                 onScrubChange: { val in
                     if !vm.isScrubbing {
@@ -429,6 +496,7 @@ struct PlayerOverlayView: View {
                     vm.isScrubbing = true
                     vm.hudModel.setScrubbing(true)
                     vm.scrubValue = vm.playbackClock.currentTime
+                    vm.beginScrubbing()
                 },
                 onScrubCommit: { target in
                     vm.hudModel.setScrubbing(false)
@@ -549,7 +617,7 @@ struct PlayerOverlayView: View {
                         .overlay(Capsule().stroke(AIOTheme.borderStrong, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
-                .help("Cycle Scaling: Fit / Fill / Zoom / 16:9 / 21:9 (Z)")
+                .help("Cycle Scaling: Fit / Fill / Zoom / 16:9 / 21:9 (C / Z)")
 
                 Button {
                     vm.pipManager.toggle()
@@ -572,9 +640,7 @@ struct PlayerOverlayView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: AIOTheme.radiusLG, style: .continuous))
-        .background(AIOTheme.card.opacity(0.72), in: RoundedRectangle(cornerRadius: AIOTheme.radiusLG, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: AIOTheme.radiusLG).stroke(AIOTheme.borderStrong, lineWidth: 1))
+        .aioControlGlass(cornerRadius: AIOTheme.radiusLG)
         .padding(.horizontal, 18)
         .padding(.bottom, 16)
     }
@@ -690,12 +756,11 @@ struct PlayerOverlayView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
+                HStack(spacing: 4) {
                     Text("Sync: \(Int(vm.subtitleOffsetMs)) ms").font(.system(size: 11, design: .monospaced))
                     Spacer()
                     Button("−500") { vm.adjustSubtitleOffset(by: -500) }.buttonStyle(.bordered).controlSize(.small)
-                    Button("−100") { vm.adjustSubtitleOffset(by: -100) }.buttonStyle(.bordered).controlSize(.small)
-                    Button("+100") { vm.adjustSubtitleOffset(by: 100) }.buttonStyle(.bordered).controlSize(.small)
+                    Button("Reset") { vm.resetSubtitleOffset() }.buttonStyle(.bordered).controlSize(.small)
                     Button("+500") { vm.adjustSubtitleOffset(by: 500) }.buttonStyle(.bordered).controlSize(.small)
                 }
                 LabeledContent("Size: \(Int(vm.subtitleFontSize)) pt") {
@@ -703,6 +768,16 @@ struct PlayerOverlayView: View {
                 }.font(.system(size: 11))
                 LabeledContent("BG: \(Int(vm.subtitleBgOpacity * 100))%") {
                     Slider(value: $vm.subtitleBgOpacity, in: 0...0.95).tint(AIOTheme.accentBright)
+                }.font(.system(size: 11))
+                LabeledContent("HDR Bright: \(Int((vm.settings.subtitleHdrBrightness * 100).rounded()))%") {
+                    Slider(value: Binding(
+                        get: { vm.settings.subtitleHdrBrightness },
+                        set: { val in
+                            vm.settings.subtitleHdrBrightness = val
+                            vm.applySubtitleTextStyleRules()
+                            vm.onSettingsChanged?(vm.settings)
+                        }
+                    ), in: 0.4...1.0).tint(AIOTheme.accentBright)
                 }.font(.system(size: 11))
             }
             .padding(10)
@@ -722,7 +797,7 @@ struct PlayerOverlayView: View {
                     .buttonStyle(.plain)
 
                     Button { vm.loadExternalSubtitle() } label: {
-                        Label(vm.externalSubtitleName ?? "Load External .srt / .vtt…", systemImage: "folder")
+                        Label(vm.externalSubtitleName ?? "Load External .srt / .vtt / .ass…", systemImage: "folder")
                             .font(.system(size: 12, weight: .medium))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(8)
@@ -730,6 +805,18 @@ struct PlayerOverlayView: View {
                             .overlay(RoundedRectangle(cornerRadius: 7).stroke(AIOTheme.accentBright.opacity(0.4), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
+
+                    if vm.context.imdbId != nil {
+                        Button { vm.searchAddonSubtitlesNow() } label: {
+                            Label("Search Addon Subtitles", systemImage: "magnifyingglass")
+                                .font(.system(size: 12, weight: .medium))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(8)
+                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(AIOTheme.borderStrong, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -811,67 +898,141 @@ private struct PlayerChromeFader<Content: View>: View {
     }
 }
 
+private final class ScrubberHoverModel: ObservableObject {
+    @Published var isHoveringTrack = false
+    @Published var hoverRatio: CGFloat = 0
+    var lastSnappedChapterStart: Double?
+}
+
 /// Isolated leaf scrubber bar observing `PlaybackClock` (`4 Hz` / `0.25s`) so timeline
 /// ticks only redraw this tiny strip and never touch the video layer container.
 private struct PlaybackScrubberBar: View {
     @ObservedObject var clock: PlaybackClock
     let chapters: [ChapterInfo]
+    var abLoopA: Double? = nil
+    var abLoopB: Double? = nil
     let formatTime: (Double) -> String
     let onScrubChange: (Double) -> Void
     let onScrubStart: () -> Void
     let onScrubCommit: (Double) -> Void
 
+    @StateObject private var hover = ScrubberHoverModel()
+
     var body: some View {
         HStack(spacing: 10) {
             Text(formatTime(clock.isScrubbing ? clock.scrubValue : clock.currentTime))
                 .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
                 .foregroundStyle(.white.opacity(0.9))
                 .frame(width: 58, alignment: .leading)
 
-            ZStack {
-                Slider(
-                    value: Binding(
-                        get: { clock.isScrubbing ? clock.scrubValue : clock.currentTime },
-                        set: { val in
-                            clock.isScrubbing = true
-                            clock.scrubValue = val
-                            onScrubChange(val)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Slider(
+                        value: Binding(
+                            get: { clock.isScrubbing ? clock.scrubValue : clock.currentTime },
+                            set: { val in
+                                clock.isScrubbing = true
+                                clock.scrubValue = val
+                                if let ch = chapters.first(where: { abs($0.startSeconds - val) < 1.5 }) {
+                                    if hover.lastSnappedChapterStart != ch.startSeconds {
+                                        hover.lastSnappedChapterStart = ch.startSeconds
+                                        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                                    }
+                                } else {
+                                    hover.lastSnappedChapterStart = nil
+                                }
+                                onScrubChange(val)
+                            }
+                        ),
+                        in: 0...max(clock.duration, 1),
+                        onEditingChanged: { editing in
+                            if editing {
+                                clock.isScrubbing = true
+                                clock.scrubValue = clock.currentTime
+                                onScrubStart()
+                            } else {
+                                let target = clock.scrubValue
+                                clock.isScrubbing = false
+                                hover.lastSnappedChapterStart = nil
+                                onScrubCommit(target)
+                            }
                         }
-                    ),
-                    in: 0...max(clock.duration, 1),
-                    onEditingChanged: { editing in
-                        if editing {
-                            clock.isScrubbing = true
-                            clock.scrubValue = clock.currentTime
-                            onScrubStart()
-                        } else {
-                            let target = clock.scrubValue
-                            clock.isScrubbing = false
-                            onScrubCommit(target)
-                        }
-                    }
-                )
-                .tint(AIOTheme.accent)
+                    )
+                    .tint(AIOTheme.accent)
+                    .scaleEffect(x: 1.0, y: hover.isHoveringTrack ? 1.25 : 1.0, anchor: .center)
+                    .animation(.easeOut(duration: 0.14), value: hover.isHoveringTrack)
 
-                if clock.duration > 0 && !chapters.isEmpty {
-                    GeometryReader { geo in
+                    if clock.duration > 0 {
+                        // Subtle chapter ticks
                         ForEach(chapters) { chapter in
                             let ratio = min(max(chapter.startSeconds / clock.duration, 0), 1)
                             Rectangle()
                                 .fill(Color.white.opacity(0.75))
-                                .frame(width: 2, height: 9)
+                                .frame(width: 2, height: hover.isHoveringTrack ? 12 : 9)
                                 .position(x: geo.size.width * ratio, y: geo.size.height / 2)
-                                .help("\(chapter.title) (\(formatTime(chapter.startSeconds)))")
+                                .allowsHitTesting(false)
+                        }
+
+                        // A-B Loop markers
+                        if let a = abLoopA {
+                            let ra = min(max(a / clock.duration, 0), 1)
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(AIOTheme.accentBright)
+                                .frame(width: 3, height: 14)
+                                .position(x: geo.size.width * ra, y: geo.size.height / 2)
+                                .allowsHitTesting(false)
+                        }
+                        if let b = abLoopB {
+                            let rb = min(max(b / clock.duration, 0), 1)
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(AIOTheme.accentBright)
+                                .frame(width: 3, height: 14)
+                                .position(x: geo.size.width * rb, y: geo.size.height / 2)
+                                .allowsHitTesting(false)
+                        }
+
+                        // Floating hover timecode + chapter pill
+                        if hover.isHoveringTrack {
+                            let hoverSec = Double(hover.hoverRatio) * clock.duration
+                            let chTitle = chapters.last(where: { $0.startSeconds <= hoverSec })?.title
+                            let pillText = chTitle.map { "\(formatTime(hoverSec)) · \($0)" } ?? formatTime(hoverSec)
+                            Text(pillText)
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.black.opacity(0.84), in: Capsule())
+                                .overlay(Capsule().stroke(AIOTheme.borderStrong, lineWidth: 1))
+                                .position(
+                                    x: min(max(geo.size.width * hover.hoverRatio, 54), max(54, geo.size.width - 54)),
+                                    y: -14
+                                )
+                                .allowsHitTesting(false)
                         }
                     }
-                    .allowsHitTesting(false)
+                }
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let loc):
+                        hover.isHoveringTrack = true
+                        if geo.size.width > 0 {
+                            hover.hoverRatio = min(max(loc.x / geo.size.width, 0), 1)
+                        }
+                    case .ended:
+                        hover.isHoveringTrack = false
+                    }
                 }
             }
-            .frame(height: 18)
+            .frame(height: 20)
 
             let remaining = max(0, clock.duration - (clock.isScrubbing ? clock.scrubValue : clock.currentTime))
             Text(clock.duration > 0 ? "-\(formatTime(remaining))" : formatTime(clock.duration))
                 .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
                 .foregroundStyle(AIOTheme.textSecondary)
                 .frame(width: 64, alignment: .trailing)
         }
@@ -888,6 +1049,7 @@ final class StartupProgressModel: ObservableObject {
     @Published private(set) var detail: String = "Connecting"
     @Published private(set) var speedText: String?
     @Published private(set) var isActive: Bool = false
+    @Published private(set) var showTryNextButton: Bool = false
 
     private enum Mode {
         case idle
@@ -903,6 +1065,9 @@ final class StartupProgressModel: ObservableObject {
     private var proxy: ProxyClient?
     private weak var player: AVPlayer?
     private var speedProvider: (() -> Double?)?
+    private var peerProvider: (() -> Int?)?
+    private var canTryNextProvider: (() -> Bool)?
+    var onTryNext: (() -> Void)?
     private var upstreamSpeedBps: Double = 0
     private var hasOfficialProgress = false
     private let targetSeconds: Double = 12.0
@@ -911,7 +1076,10 @@ final class StartupProgressModel: ObservableObject {
         proxy: ProxyClient,
         player: AVPlayer,
         generation: Int,
-        speedProvider: @escaping () -> Double?
+        speedProvider: @escaping () -> Double?,
+        peerProvider: @escaping () -> Int?,
+        canTryNextProvider: (() -> Bool)? = nil,
+        onTryNext: (() -> Void)? = nil
     ) {
         pollTask?.cancel()
         pollTask = nil
@@ -919,9 +1087,13 @@ final class StartupProgressModel: ObservableObject {
         self.player = player
         self.generation = generation
         self.speedProvider = speedProvider
+        self.peerProvider = peerProvider
+        self.canTryNextProvider = canTryNextProvider
+        self.onTryNext = onTryNext
         self.startedAt = Date()
         self.upstreamSpeedBps = 0
         self.hasOfficialProgress = false
+        self.showTryNextButton = false
         self.mode = .connecting
         self.percent = 0
         setDetail("Connecting")
@@ -951,6 +1123,7 @@ final class StartupProgressModel: ObservableObject {
         pollTask = nil
         percent = 100
         isActive = false
+        showTryNextButton = false
         mode = .idle
         setSpeed(nil)
     }
@@ -966,6 +1139,7 @@ final class StartupProgressModel: ObservableObject {
         generation = -1
         mode = .idle
         isActive = false
+        showTryNextButton = false
         percent = 0
         hasOfficialProgress = false
         upstreamSpeedBps = 0
@@ -973,6 +1147,9 @@ final class StartupProgressModel: ObservableObject {
         setSpeed(nil)
         proxy = nil
         speedProvider = nil
+        peerProvider = nil
+        canTryNextProvider = nil
+        onTryNext = nil
     }
 
     private func startPolling(generation: Int) {
@@ -1046,6 +1223,12 @@ final class StartupProgressModel: ObservableObject {
         if next != percent {
             percent = next
         }
+        let noPeers = (peerProvider?() ?? 0) == 0
+        let deadStream = elapsed >= 15.0 && (!hasOfficialProgress || percent == 0) && noPeers
+        let shouldOfferNext = deadStream && (canTryNextProvider?() ?? false)
+        if shouldOfferNext != showTryNextButton {
+            showTryNextButton = shouldOfferNext
+        }
         updateSpeed()
     }
 
@@ -1056,15 +1239,17 @@ final class StartupProgressModel: ObservableObject {
         } else if upstreamSpeedBps.isFinite, upstreamSpeedBps > 0 {
             bps = upstreamSpeedBps
         }
-        guard let bps, bps >= 64 * 1024 else {
-            setSpeed(nil)
-            return
+        var parts: [String] = []
+        if let bps, bps >= 64 * 1024 {
+            let mb = bps / (1024.0 * 1024.0)
+            parts.append(mb >= 1.0
+                ? String(format: "%.1f MB/s", mb)
+                : String(format: "%.0f KB/s", bps / 1024.0))
         }
-        let mb = bps / (1024.0 * 1024.0)
-        let text = mb >= 1.0
-            ? String(format: "%.1f MB/s", mb)
-            : String(format: "%.0f KB/s", bps / 1024.0)
-        setSpeed(text)
+        if let peers = peerProvider?(), peers > 0 {
+            parts.append("\(peers) \(peers == 1 ? "peer" : "peers")")
+        }
+        setSpeed(parts.isEmpty ? nil : parts.joined(separator: " · "))
     }
 
     private func setDetail(_ value: String) {
@@ -1112,6 +1297,18 @@ struct StartupProgressView: View {
                         .foregroundStyle(.white.opacity(0.55))
                         .opacity(model.detail.isEmpty ? 0 : 1)
                         .animation(.easeOut(duration: 0.14), value: model.detail)
+                    if model.showTryNextButton {
+                        Button("Try Next Best Stream") {
+                            model.onTryNext?()
+                        }
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(AIOTheme.accent, in: Capsule())
+                        .buttonStyle(.plain)
+                        .padding(.top, 2)
+                    }
                 }
                 .padding(.horizontal, 22)
                 .padding(.vertical, 15)
@@ -1121,7 +1318,7 @@ struct StartupProgressView: View {
             }
         }
         .animation(.easeOut(duration: 0.15), value: model.isActive)
-        .allowsHitTesting(false)
+        .allowsHitTesting(model.showTryNextButton)
     }
 }
 

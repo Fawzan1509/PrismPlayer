@@ -20,6 +20,8 @@ struct ContentView: View {
                 QuickOpenPalette(appState: appState)
             }
 
+            UpdatePromptPresenter(updater: appState.updater)
+
             // Global subtle toast / error banner while browsing
             if !appState.isShowingPlayer && !appState.showCommandPalette {
                 VStack {
@@ -151,13 +153,15 @@ struct ContentView: View {
         }
         .onKeyPress(.leftArrow) {
             guard !isEditingText, appState.isShowingPlayer, !appState.showCommandPalette else { return .ignored }
-            vm.skip(by: -10)
+            let mods = NSApp.currentEvent?.modifierFlags ?? []
+            vm.skip(by: mods.contains(.shift) ? -30 : -10)
             vm.hudModel.wakeHUD()
             return .handled
         }
         .onKeyPress(.rightArrow) {
             guard !isEditingText, appState.isShowingPlayer, !appState.showCommandPalette else { return .ignored }
-            vm.skip(by: 10)
+            let mods = NSApp.currentEvent?.modifierFlags ?? []
+            vm.skip(by: mods.contains(.shift) ? 30 : 10)
             vm.hudModel.wakeHUD()
             return .handled
         }
@@ -221,12 +225,12 @@ struct ContentView: View {
         }
         .onKeyPress(characters: CharacterSet(charactersIn: "gG")) { _ in
             guard !isEditingText, appState.isShowingPlayer, !appState.showCommandPalette else { return .ignored }
-            vm.nudgeSubtitleOffset(byMs: -50)
+            vm.nudgeSubtitleOffset(byMs: -500)
             return .handled
         }
         .onKeyPress(characters: CharacterSet(charactersIn: "hH")) { _ in
             guard !isEditingText, appState.isShowingPlayer, !appState.showCommandPalette else { return .ignored }
-            vm.nudgeSubtitleOffset(byMs: 50)
+            vm.nudgeSubtitleOffset(byMs: 500)
             return .handled
         }
         .onKeyPress(characters: CharacterSet(charactersIn: "[")) { _ in
@@ -249,26 +253,25 @@ struct ContentView: View {
             vm.pipManager.toggle()
             return .handled
         }
-        .onKeyPress(characters: CharacterSet(charactersIn: "zZ")) { _ in
+        .onKeyPress(characters: CharacterSet(charactersIn: "zZcC")) { _ in
             guard !isEditingText, appState.isShowingPlayer, !appState.showCommandPalette else { return .ignored }
             vm.cycleAspectMode()
             return .handled
         }
-        .onKeyPress(.leftArrow, phases: .down) { press in
+        .onKeyPress(characters: CharacterSet(charactersIn: ",")) { _ in
             guard !isEditingText, appState.isShowingPlayer, !appState.showCommandPalette else { return .ignored }
-            if press.modifiers.contains(.shift) {
-                vm.jumpToPreviousChapter()
-                return .handled
-            }
-            return .ignored
+            vm.stepFrame(by: -1)
+            return .handled
         }
-        .onKeyPress(.rightArrow, phases: .down) { press in
+        .onKeyPress(characters: CharacterSet(charactersIn: ".")) { _ in
             guard !isEditingText, appState.isShowingPlayer, !appState.showCommandPalette else { return .ignored }
-            if press.modifiers.contains(.shift) {
-                vm.jumpToNextChapter()
-                return .handled
-            }
-            return .ignored
+            vm.stepFrame(by: 1)
+            return .handled
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "lL")) { _ in
+            guard !isEditingText, appState.isShowingPlayer, !appState.showCommandPalette else { return .ignored }
+            vm.cycleABLoop()
+            return .handled
         }
     }
 

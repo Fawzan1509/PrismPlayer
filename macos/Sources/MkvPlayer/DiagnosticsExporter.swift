@@ -139,6 +139,37 @@ enum DiagnosticsExporter {
     }
 
     @MainActor
+    static func saveRedactedReport(
+        proxy: ProxyClient,
+        player: AVPlayer,
+        metrics: AVMetricsTracker,
+        reconnectReason: String? = nil
+    ) async -> URL? {
+        let backend = await proxy.fetchDiagnostics()
+        let report = buildReportText(
+            backend: backend,
+            player: player,
+            metrics: metrics,
+            reconnectReason: reconnectReason
+        )
+        let redacted = redactSecrets(report)
+
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "prismplayer-diagnostics.txt"
+        panel.canCreateDirectories = true
+        panel.allowedContentTypes = [.plainText]
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return nil
+        }
+        do {
+            try redacted.data(using: .utf8)?.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    @MainActor
     private static func buildReportText(
         backend: BackendDiagnosticsResponse?,
         player: AVPlayer,
@@ -153,6 +184,9 @@ enum DiagnosticsExporter {
         lines.append("App Version: \(appVer)")
         if let b = backend {
             lines.append("Backend: v\(b.version) (\(b.os)/\(b.arch))")
+            if let hp = b.hardwareProfile, !hp.isEmpty {
+                lines.append("Hardware Profile: \(hp)")
+            }
             lines.append("ffmpeg: \(b.ffmpegVersion ?? "unknown")")
             lines.append("dovi_rpu_bsf: \(b.doviRpuAvailable)  |  dovi_tool: \(b.doviToolAvailable)")
             lines.append("Active Sessions: \(b.activeSessions)")
@@ -163,13 +197,20 @@ enum DiagnosticsExporter {
             }
             if let r = b.ringStats {
                 let mb = Double(r.totalBytes) / (1024.0 * 1024.0)
-                lines.append(String(format: "Ring Buffer: %d segs | %.1f MB | req=%d committed=%d | pauses=%d evicted=%d | endlist=%@",
+                lines.append(String(format: "Ring Buffer: %d segs | %.1f MB | req=%d committed=%d | full_waits=%d empty_waits=%d overflow_evictions=%d | pauses=%d evicted=%d | endlist=%@",
                                     r.bufferedSegments, mb, r.highestRequestedSeg, r.highestCommittedSeg ?? 0,
+                                    r.fullWaits ?? 0, r.emptyWaits ?? 0, r.overflowEvictions ?? 0,
                                     r.pacingPauses, r.evictedSegments, r.endlistReceived ? "true" : "false"))
             }
             lines.append("TorrServer: state=\(b.torrserverState) running=\(b.torrserverRunning) port=\(b.torrserverPort.map(String.init) ?? "none") source=\(b.torrserverBinarySource ?? "none")")
             if let spd = b.p2pSpeed {
                 lines.append("P2P: \(spd) | \(b.p2pSeeders ?? 0)S/\(b.p2pPeers ?? 0)P | preload=\(Int((b.p2pPreloadPercent ?? 0).rounded()))% | health=\(b.p2pHealth ?? "n/a")")
+            }
+            if let errs = b.recentErrors, !errs.isEmpty {
+                lines.append("Recent Backend Errors (\(errs.count)):")
+                for e in errs {
+                    lines.append("  \(e)")
+                }
             }
         } else {
             lines.append("Backend: unreachable")
@@ -214,6 +255,17 @@ enum DiagnosticsExporter {
         if let kvRegex = try? NSRegularExpression(pattern: "(?i)\\b(api_key|apikey|token|access_token|refresh_token|client_secret|auth|cookie|sig|signature|password|pass|hdnea|x-amz-signature)=([^&\\s\"',;)]+)") {
             let range = NSRange(out.startIndex..<out.endIndex, in: out)
             out = kvRegex.stringByReplacingMatches(in: out, range: range, withTemplate: "$1=[REDACTED]")
+        }
+        // Strip remaining presigned URL query parameters
+        if let urlRegex = try? NSRegularExpression(pattern: "https?://[^\\s'\"\\)\\]>]+\\?[^\\s'\"\\)\\]>]+") {
+            let range = NSRange(out.startIndex..<out.endIndex, in: out)
+            for match in urlRegex.matches(in: out, range: range).reversed() {
+                guard let swiftRange = Range(match.range, in: out) else { continue }
+                let token = String(out[swiftRange])
+                if let qIdx = token.firstIndex(of: "?") {
+                    out.replaceSubrange(swiftRange, with: String(token[..<qIdx]) + "?[…]")
+                }
+            }
         }
         return out
     }
