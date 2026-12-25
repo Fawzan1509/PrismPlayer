@@ -67,16 +67,22 @@ impl Default for RingConfig {
 
 /// Forward pacing starts to pause once buffered bytes reach this share of the budget.
 pub const RAM_PACING_FILL_PERCENT: usize = 92;
+/// Once paused for a full ring, ingest resumes promptly once usage drops to this share
+/// (prevents `Full`/`Empty` thrashing around the 92% threshold).
+pub const RAM_PACING_RESUME_PERCENT: usize = 78;
 /// Generous segment safety cap so low-bitrate streams can fill the user's RAM budget.
 pub const MAX_RING_SEGMENTS: usize = 600;
 /// Safe minimum footprint for dynamically sized rings (bytes).
+#[cfg(test)]
 pub const MIN_DYNAMIC_RING_BYTES: usize = 64 * 1024 * 1024;
 /// Target buffered seconds used to scale the active ring budget from probed bitrate.
+#[cfg(test)]
 pub const DYNAMIC_RING_TARGET_SECONDS: f64 = 90.0;
 
 /// Scales the active RAM ring budget from the probed stream bitrate (bytes/sec),
 /// strictly clamped between [`MIN_DYNAMIC_RING_BYTES`] and the user's configured
 /// RAM buffer cap. Unknown/invalid bitrate falls back to the configured cap.
+#[cfg(test)]
 pub fn compute_dynamic_ring_target_bytes(
     bitrate_bytes_per_sec: Option<f64>,
     configured_cap_bytes: usize,
@@ -165,13 +171,16 @@ struct RingInner {
     committed_segments: u64,
     stream_bitrate_bps: Option<f64>,
     target_max_bytes: usize,
+    paused_for_full: bool,
     logged_first_init: bool,
     memory_pressure: bool,
 }
 
 impl RingInner {
     fn new(config: RingConfig) -> Self {
-        let target_max_bytes = compute_dynamic_ring_target_bytes(None, config.max_bytes);
+        // Respect the user's explicit RAM Buffer cap directly rather than silently
+        // shrinking it down to 90s of bitrate (e.g. 217 MB on a 20.3 Mbps stream).
+        let target_max_bytes = config.max_bytes;
         Self {
             config,
             inits: HashMap::new(),
@@ -190,6 +199,7 @@ impl RingInner {
             committed_segments: 0,
             stream_bitrate_bps: None,
             target_max_bytes,
+            paused_for_full: false,
             logged_first_init: false,
             memory_pressure: false,
         }
@@ -235,28 +245,22 @@ impl HlsRingBuffer {
         self.inner.read().await.config.clone()
     }
 
-    /// Updates the probed stream bitrate (bytes/sec) and recomputes the clamped
-    /// dynamic RAM ring target. Never exceeds `config.max_bytes`.
+    /// Records the probed stream bitrate (bytes/sec) for diagnostics while strictly
+    /// honoring the user's explicit configured RAM buffer cap (`config.max_bytes`).
     pub async fn set_stream_bitrate(&self, bitrate_bytes_per_sec: Option<f64>) {
         let mut inner = self.inner.write().await;
         inner.stream_bitrate_bps = bitrate_bytes_per_sec;
-        inner.target_max_bytes = compute_dynamic_ring_target_bytes(
-            inner.stream_bitrate_bps,
-            inner.config.max_bytes,
-        );
+        inner.target_max_bytes = inner.config.max_bytes;
         self.evict_locked(&mut inner);
         drop(inner);
         self.notify.notify_waiters();
     }
 
     /// Live hot-reload: replaces the RAM budget / rewind percentage and immediately
-    /// evicts excess segments, then wakes any paused `ffmpeg` PUT waiter.
+    /// evicts excess behind-playhead segments, then wakes any paused `ffmpeg` PUT waiter.
     pub async fn update_config(&self, new_config: RingConfig) {
         let mut inner = self.inner.write().await;
-        inner.target_max_bytes = compute_dynamic_ring_target_bytes(
-            inner.stream_bitrate_bps,
-            new_config.max_bytes,
-        );
+        inner.target_max_bytes = new_config.max_bytes;
         inner.config = new_config;
         self.evict_locked(&mut inner);
         drop(inner);
@@ -314,10 +318,14 @@ impl HlsRingBuffer {
         }
     }
 
-    /// RAM-budget-driven backpressure. Blocks an incoming ffmpeg `PUT` only when the
-    /// segment is ahead of the playhead and either the ring is at/above 92% of
-    /// `ram_buffer_limit_mb`, the 600-segment safety cap is reached, or macOS memory
-    /// pressure is active. Returns `false` if cancelled (seek or session closed).
+    /// RAM-budget-driven backpressure with hysteresis and behind-playhead eviction first.
+    ///
+    /// Before pausing ingest or incrementing `full_waits`, evicts already-consumed
+    /// segments behind `highest_requested_seg` down to `MIN_REWIND_SEGMENTS`. Pauses
+    /// only when the segment is ahead of the playhead, at least `MIN_FORWARD_SEGMENTS`
+    /// are buffered ahead, and either memory pressure is active or usage exceeds the
+    /// high-water mark (`92%`). Once paused, resumes promptly at `<= 78%` or when the
+    /// forward cushion dips below `MIN_FORWARD_SEGMENTS`.
     pub async fn wait_for_backpressure(&self, filename: &str) -> bool {
         let Some(seg_idx) = parse_segment_index(filename) else {
             return !self.cancel.is_cancelled();
@@ -330,27 +338,51 @@ impl HlsRingBuffer {
                 if counted {
                     let mut inner = self.inner.write().await;
                     inner.pacing_waiters = inner.pacing_waiters.saturating_sub(1);
+                    if inner.pacing_waiters == 0 {
+                        inner.paused_for_full = false;
+                    }
                 }
                 return false;
             }
             let should_wait = {
-                let inner = self.inner.read().await;
-                let threshold =
+                let mut inner = self.inner.write().await;
+                // Always free already-played segments behind `read_cursor` before pausing.
+                self.evict_locked(&mut inner);
+
+                let high_water =
                     inner.target_max_bytes.saturating_mul(RAM_PACING_FILL_PERCENT) / 100;
+                let low_water =
+                    inner.target_max_bytes.saturating_mul(RAM_PACING_RESUME_PERCENT) / 100;
                 let ahead_of_player = seg_idx > inner.highest_requested_seg;
-                // Never pause ahead buffering until a minimum forward cushion is
-                // already in RAM, so a brief memory-pressure/threshold hit cannot
-                // starve AVPlayer and trigger a false reconnect.
                 let ahead_segments = inner
                     .segments
                     .values()
                     .filter(|(idx, _)| *idx > inner.highest_requested_seg)
                     .count();
-                ahead_of_player
-                    && ahead_segments >= MIN_FORWARD_SEGMENTS
-                    && (inner.memory_pressure
-                        || inner.total_bytes >= threshold
-                        || inner.segments.len() >= MAX_RING_SEGMENTS)
+
+                let over_cap = inner.total_bytes >= high_water
+                    || inner.segments.len() >= MAX_RING_SEGMENTS;
+                let below_resume = inner.total_bytes <= low_water
+                    && inner.segments.len() < MAX_RING_SEGMENTS;
+
+                if !ahead_of_player || ahead_segments < MIN_FORWARD_SEGMENTS {
+                    inner.paused_for_full = false;
+                    false
+                } else if inner.memory_pressure {
+                    true
+                } else if inner.paused_for_full {
+                    if below_resume {
+                        inner.paused_for_full = false;
+                        false
+                    } else {
+                        true
+                    }
+                } else if over_cap {
+                    inner.paused_for_full = true;
+                    true
+                } else {
+                    false
+                }
             };
             if !should_wait {
                 if counted {
@@ -371,9 +403,12 @@ impl HlsRingBuffer {
                 _ = self.cancel.cancelled() => {
                     let mut inner = self.inner.write().await;
                     inner.pacing_waiters = inner.pacing_waiters.saturating_sub(1);
+                    if inner.pacing_waiters == 0 {
+                        inner.paused_for_full = false;
+                    }
                     return false;
                 }
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
             }
         }
     }
@@ -454,14 +489,15 @@ impl HlsRingBuffer {
             .map(|(i, b)| (*i, b.clone()))?;
 
         let prev = inner.highest_requested_seg;
+        let prev_evicted = inner.evicted_segments;
         inner.has_client_request = true;
         if seg_idx > inner.highest_requested_seg {
             inner.highest_requested_seg = seg_idx;
         }
         self.evict_locked(&mut inner);
-        let advanced = inner.highest_requested_seg > prev;
+        let should_notify = inner.highest_requested_seg > prev || inner.evicted_segments > prev_evicted;
         drop(inner);
-        if advanced {
+        if should_notify {
             self.notify.notify_waiters();
         }
         Some(data)
@@ -593,17 +629,21 @@ impl HlsRingBuffer {
         false
     }
 
-    /// Keeps init*.mp4 pinned, retains up to `rewind_percent` of the RAM budget behind
-    /// `AVPlayer` for zero-restart rewinds, and trims oldest played segments when
-    /// approaching the budget. During memory pressure only the minimum safe window
-    /// (the active segment plus one behind it) is kept.
+    /// Keeps `init*.mp4` pinned, retains up to `rewind_percent` of the RAM budget behind
+    /// `read_cursor` for instant rewinds, and aggressively evicts already-played segments
+    /// down to `MIN_REWIND_SEGMENTS` (~12s) whenever approaching the budget so ingest
+    /// doesn't pause unnecessarily.
+    ///
+    /// **Critical invariant:** Under normal playback (`!memory_pressure`), this function
+    /// NEVER evicts unread forward segments (`idx > active_idx`). Only macOS memory
+    /// pressure may shed farthest-ahead segments as a last resort after behind-playhead
+    /// segments are exhausted.
     fn evict_locked(&self, inner: &mut RingInner) {
         let max_bytes = inner.target_max_bytes;
         let threshold = max_bytes.saturating_mul(RAM_PACING_FILL_PERCENT) / 100;
         let active_idx = inner.highest_requested_seg;
 
-        // 1. Rewind-window trim behind the playhead, always keeping a small
-        //    minimum rewind margin (2 segments in normal mode, 1 under pressure).
+        // 1. Evict already-consumed segments behind `read_cursor`.
         if inner.has_client_request {
             let behind_budget_pct = if inner.memory_pressure {
                 0
@@ -616,12 +656,12 @@ impl HlsRingBuffer {
             } else {
                 MIN_REWIND_SEGMENTS
             };
-            while let Some((key, len)) = inner
+            while let Some(key) = inner
                 .segments
                 .iter()
                 .filter(|(_, (idx, _))| *idx < active_idx)
                 .min_by_key(|(_, (idx, _))| *idx)
-                .map(|(k, (_, b))| (k.clone(), b.len()))
+                .map(|(k, _)| k.clone())
             {
                 let behind_bytes: usize = inner
                     .segments
@@ -636,9 +676,9 @@ impl HlsRingBuffer {
                     .count();
                 let can_trim = behind_count > min_keep_behind;
                 let over_rewind_budget = can_trim && behind_bytes > behind_budget_bytes;
-                let approaching_limit = can_trim
-                    && inner.total_bytes >= threshold
-                    && behind_bytes.saturating_sub(len) >= behind_budget_bytes;
+                // When nearing the ring limit, ALWAYS free played segments down to
+                // `min_keep_behind` so unread forward playback never stalls!
+                let approaching_limit = can_trim && inner.total_bytes >= threshold;
                 let pressure_trim = inner.memory_pressure && behind_count > 1;
                 if !(over_rewind_budget || approaching_limit || pressure_trim) {
                     break;
@@ -646,15 +686,16 @@ impl HlsRingBuffer {
                 if let Some((_, b)) = inner.segments.remove(&key) {
                     inner.total_bytes = inner.total_bytes.saturating_sub(b.len());
                     inner.evicted_segments += 1;
-                    if inner.memory_pressure || approaching_limit {
+                    if inner.memory_pressure {
                         inner.overflow_evictions += 1;
                     }
                 }
             }
         }
 
-        // 2. Hard memory cap: keep init*.mp4 pinned and never drop the active segment
-        //    while other segments are available.
+        // 2. Hard memory cap: ALWAYS evict behind-playhead segments first.
+        //    Under normal playback, NEVER drop unread forward segments (`idx > active_idx`) —
+        //    let `wait_for_backpressure` pause ingest instead of discarding data AVPlayer needs!
         while inner.total_bytes > max_bytes && inner.segments.len() > 1 {
             let behind = inner
                 .segments
@@ -662,19 +703,18 @@ impl HlsRingBuffer {
                 .filter(|(_, (idx, _))| *idx < active_idx)
                 .min_by_key(|(_, (idx, _))| *idx)
                 .map(|(k, _)| k.clone());
-            let farthest_ahead = inner
-                .segments
-                .iter()
-                .filter(|(_, (idx, _))| *idx > active_idx)
-                .max_by_key(|(_, (idx, _))| *idx)
-                .map(|(k, _)| k.clone());
-            let non_active_oldest = inner
-                .segments
-                .iter()
-                .filter(|(_, (idx, _))| *idx != active_idx)
-                .min_by_key(|(_, (idx, _))| *idx)
-                .map(|(k, _)| k.clone());
-            let candidate = behind.or(farthest_ahead).or(non_active_oldest);
+            let candidate = if inner.memory_pressure {
+                behind.or_else(|| {
+                    inner
+                        .segments
+                        .iter()
+                        .filter(|(_, (idx, _))| *idx > active_idx)
+                        .max_by_key(|(_, (idx, _))| *idx)
+                        .map(|(k, _)| k.clone())
+                })
+            } else {
+                behind
+            };
             let Some(k) = candidate else { break };
             if let Some((_, b)) = inner.segments.remove(&k) {
                 inner.total_bytes = inner.total_bytes.saturating_sub(b.len());

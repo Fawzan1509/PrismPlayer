@@ -245,6 +245,18 @@ final class PlayerViewModel: ObservableObject {
         applySpatialAudioToCurrentItem()
     }
 
+    /// Computes a healthy `AVPlayerItem.preferredForwardBufferDuration` (45–60s baseline,
+    /// safely capped within 75% of the active RAM ring capacity when bitrate is known).
+    private func effectiveForwardBufferDuration() -> Double {
+        let userFloor = Double(max(45, settings.avplayerForwardBufferSec))
+        let capBytes = Double(max(128, settings.ramBufferLimitMb)) * 1024.0 * 1024.0
+        if let reqBps = session?.requiredBps, reqBps > 0 {
+            let ringSeconds = (capBytes * 0.75) / reqBps
+            return min(userFloor, max(30.0, ringSeconds.rounded(.down)))
+        }
+        return userFloor
+    }
+
     /// Applies buffer settings immediately, including the active `AVPlayerItem`.
     func applyBufferSettings(_ newSettings: AppSettings) {
         settings.ramBufferLimitMb = newSettings.ramBufferLimitMb
@@ -252,7 +264,7 @@ final class PlayerViewModel: ObservableObject {
         settings.avplayerForwardBufferSec = newSettings.avplayerForwardBufferSec
         settings.prebufferWhilePaused = newSettings.prebufferWhilePaused
         guard let item = player.currentItem else { return }
-        let target = Double(max(15, newSettings.avplayerForwardBufferSec))
+        let target = effectiveForwardBufferDuration()
         if item.preferredForwardBufferDuration != target {
             item.preferredForwardBufferDuration = target
         }
@@ -425,7 +437,7 @@ final class PlayerViewModel: ObservableObject {
     func enqueueNextEpisodeItem(url: URL) {
         clearQueuedNextEpisodeItem()
         let nextItem = AVPlayerItem(url: url)
-        nextItem.preferredForwardBufferDuration = Double(max(15, settings.avplayerForwardBufferSec))
+        nextItem.preferredForwardBufferDuration = effectiveForwardBufferDuration()
         nextItem.allowedAudioSpatializationFormats = SpatialAudioMode.from(settings.spatialAudioMode).formats
         if player.canInsert(nextItem, after: player.currentItem) {
             player.insert(nextItem, after: player.currentItem)
@@ -2285,7 +2297,7 @@ final class PlayerViewModel: ObservableObject {
 
         // Live bitrate watchdog: uses the user's AVPlayer forward buffer as baseline and
         // escalates to at least 45s if live throughput stays below 1.2x required for >5s.
-        let configuredForward = Double(max(15, settings.avplayerForwardBufferSec))
+        let configuredForward = effectiveForwardBufferDuration()
         guard let reqBps = session?.requiredBps, reqBps > 0,
               let liveBps = p2pTelemetry.stats?.downloadSpeedBps,
               p2pTelemetry.isActiveP2P
@@ -2323,7 +2335,7 @@ final class PlayerViewModel: ObservableObject {
         guard isPlaybackStillWanted(generation: generation) else { return false }
         itemCancellables.removeAll()
         let item = AVPlayerItem(url: url)
-        item.preferredForwardBufferDuration = Double(max(15, settings.avplayerForwardBufferSec))
+        item.preferredForwardBufferDuration = effectiveForwardBufferDuration()
         item.allowedAudioSpatializationFormats = SpatialAudioMode.from(settings.spatialAudioMode).formats
         applyPlaybackRateAndPitch(rate: playbackRate, to: item)
         let lum = Float(PlaybackHelpers.subtitleLuminance(isHDR: isCurrentVideoHDR, hdrBrightness: settings.subtitleHdrBrightness))

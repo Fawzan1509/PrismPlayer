@@ -4233,7 +4233,7 @@ async fn test_ring_dynamic_buffer_sizing_scales_and_clamps_to_user_cap() {
     // A tiny configured cap is never exceeded by the floor.
     assert_eq!(compute_dynamic_ring_target_bytes(Some(1_000.0), 16 * mb), 16 * mb);
 
-    // Ring integration: active target tracks bitrate and live settings changes.
+    // Ring integration: explicit user RAM cap is strictly honored (never shrunk to 90s of bitrate).
     let cfg = RingConfig {
         max_bytes: 512 * mb,
         rewind_percent: 15,
@@ -4242,7 +4242,7 @@ async fn test_ring_dynamic_buffer_sizing_scales_and_clamps_to_user_cap() {
     };
     let ring = HlsRingBuffer::new(cfg.clone());
     ring.set_stream_bitrate(Some(1_500_000.0)).await;
-    assert_eq!(ring.stats().await.buffer_limit_bytes, p1080);
+    assert_eq!(ring.stats().await.buffer_limit_bytes, 512 * mb);
     ring.set_stream_bitrate(Some(100_000_000.0)).await;
     assert_eq!(ring.stats().await.buffer_limit_bytes, 512 * mb);
     let mut capped_cfg = cfg;
@@ -4253,6 +4253,97 @@ async fn test_ring_dynamic_buffer_sizing_scales_and_clamps_to_user_cap() {
         ring.stats().await.buffer_limit_bytes <= 128 * mb,
         "active target must never exceed the user's configured RAM cap"
     );
+}
+
+#[tokio::test]
+async fn test_explicit_1gb_user_cap_not_shrunk_on_20mbps_stream() {
+    use crate::hls_ring::{HlsRingBuffer, RingConfig};
+
+    let one_gb = 1024 * 1024 * 1024;
+    let ring = HlsRingBuffer::new(RingConfig {
+        max_bytes: one_gb,
+        rewind_percent: 15,
+        forward_buffer_sec: 60,
+        prebuffer_while_paused: true,
+    });
+    // 20.3 Mbps ≈ 2,537,500 bytes/sec (previously shrunk down to ~217 MiB!)
+    ring.set_stream_bitrate(Some(2_537_500.0)).await;
+    assert_eq!(
+        ring.stats().await.buffer_limit_bytes,
+        one_gb,
+        "explicit 1 GB user cap must not be shrunk down to ~217 MB"
+    );
+}
+
+#[tokio::test]
+async fn test_eviction_trims_behind_cursor_and_never_drops_unread_forward() {
+    use axum::body::Bytes;
+    use crate::hls_ring::{HlsRingBuffer, RingConfig};
+
+    // Budget fits ~10 segments of 100 bytes each.
+    let ring = HlsRingBuffer::new(RingConfig {
+        max_bytes: 1000,
+        rewind_percent: 15,
+        forward_buffer_sec: 60,
+        prebuffer_while_paused: true,
+    });
+    assert!(ring.commit_file("init.mp4", Bytes::from(vec![0u8; 20])).await);
+    for i in 0..9u64 {
+        assert!(ring.commit_file(&format!("seg_{i:05}.m4s"), Bytes::from(vec![0u8; 100])).await);
+    }
+    // Player advances read_cursor through segment 5.
+    for i in 0..=5u64 {
+        assert!(ring.get_file(&format!("seg_{i:05}.m4s")).await.is_some());
+    }
+    // Push more segments so total exceeds 92% threshold and 1000-byte cap.
+    for i in 9..13u64 {
+        assert!(ring.commit_file(&format!("seg_{i:05}.m4s"), Bytes::from(vec![0u8; 100])).await);
+    }
+    let names = ring.committed_filenames().await;
+    // Already-consumed segments behind read_cursor must have been evicted.
+    assert!(!names.contains(&"seg_00000.m4s".to_string()), "oldest played segment must be evicted");
+    assert!(!names.contains(&"seg_00001.m4s".to_string()), "played segment behind rewind window must be evicted");
+    // Unread forward segments ahead of read_cursor (6..=12) MUST NOT be dropped!
+    for i in 6..=12u64 {
+        assert!(
+            names.contains(&format!("seg_{i:05}.m4s")),
+            "unread forward segment seg_{i:05}.m4s MUST never be evicted during normal playback"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_ingest_resumes_promptly_when_read_cursor_advances() {
+    use axum::body::Bytes;
+    use crate::hls_ring::{HlsRingBuffer, RingConfig};
+
+    let ring = HlsRingBuffer::new(RingConfig {
+        max_bytes: 1000,
+        rewind_percent: 10,
+        forward_buffer_sec: 60,
+        prebuffer_while_paused: true,
+    });
+    assert!(ring.commit_file("init.mp4", Bytes::from(vec![0u8; 10])).await);
+    // Fill 10 unread segments (total 1010 B > 92% high water, 10 ahead >= MIN_FORWARD_SEGMENTS=6).
+    for i in 0..10u64 {
+        assert!(ring.commit_file(&format!("seg_{i:05}.m4s"), Bytes::from(vec![0u8; 100])).await);
+    }
+    // Waiter must pause on seg_00010 because segments 1..=9 are unread ahead of cursor 0.
+    let r = ring.clone();
+    let waiter = tokio::spawn(async move { r.wait_for_backpressure("seg_00010.m4s").await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(ring.stats().await.paused_ahead, "ingest must pause while ring is full of unread segments");
+
+    // Advance read_cursor through segment 5 — freeing consumed segments drops usage below 78% resume mark.
+    for i in 0..=5u64 {
+        assert!(ring.get_file(&format!("seg_{i:05}.m4s")).await.is_some());
+    }
+    let resumed = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("paused ingest must resume promptly once read_cursor advances")
+        .expect("join ok");
+    assert!(resumed);
+    assert!(!ring.stats().await.paused_ahead);
 }
 
 #[tokio::test]
@@ -4299,7 +4390,18 @@ async fn test_ring_telemetry_counts_full_empty_and_overflow() {
         prebuffer_while_paused: true,
     });
     assert!(capped.commit_file("init.mp4", Bytes::from(vec![1u8; 4096])).await);
-    for i in 0..5u64 {
+    for i in 0..3u64 {
+        assert!(
+            capped
+                .commit_file(&format!("seg_{i:05}.m4s"), Bytes::from(vec![0u8; mb]))
+                .await
+        );
+    }
+    // Advance read_cursor to seg_00002 so played segments 0..1 are eligible for hard-cap eviction.
+    for i in 0..=2u64 {
+        assert!(capped.get_file(&format!("seg_{i:05}.m4s")).await.is_some());
+    }
+    for i in 3..5u64 {
         assert!(
             capped
                 .commit_file(&format!("seg_{i:05}.m4s"), Bytes::from(vec![0u8; mb]))
@@ -4310,7 +4412,7 @@ async fn test_ring_telemetry_counts_full_empty_and_overflow() {
     assert!(capped_stats.evicted_segments >= 1);
     assert!(
         capped_stats.overflow_evictions >= 1,
-        "hard-cap drops must count as overflow evictions"
+        "hard-cap drops behind read_cursor must count as overflow evictions"
     );
 
     let pressure = HlsRingBuffer::new(RingConfig {
